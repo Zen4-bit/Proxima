@@ -38,6 +38,7 @@ class BrowserManager {
         // Must match Electron 33's bundled Chromium version for compatibility.
         this.chromeVersion = '130.0.6723.191';
         this.userAgent = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${this.chromeVersion} Safari/537.36`;
+        this.firefoxUserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0';
 
         this.popupWebContentsIds = new Set();
 
@@ -47,7 +48,7 @@ class BrowserManager {
                 const partition = contents.session.partition || '';
                 if (partition.startsWith('persist:')) {
                     console.log(`[Popup] Forcing Firefox UA and stealth on popup in partition: ${partition}`);
-                    contents.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:119.0) Gecko/20100101 Firefox/119.0');
+                    contents.setUserAgent(this.firefoxUserAgent);
 
                     this.popupWebContentsIds.add(contents.id);
 
@@ -256,7 +257,7 @@ class BrowserManager {
         const ses = session.fromPartition(config.partition, { cache: true });
 
         if (provider === 'claude') {
-            ses.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:119.0) Gecko/20100101 Firefox/119.0');
+            ses.setUserAgent(this.firefoxUserAgent);
         } else {
             ses.setUserAgent(this.userAgent);
         }
@@ -302,9 +303,9 @@ class BrowserManager {
                     const keys = Object.keys(headers);
                     const match = keys.find(k => k.toLowerCase() === 'user-agent');
                     if (match) {
-                        headers[match] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:119.0) Gecko/20100101 Firefox/119.0';
+                        headers[match] = this.firefoxUserAgent;
                     } else {
-                        headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:119.0) Gecko/20100101 Firefox/119.0';
+                        headers['User-Agent'] = this.firefoxUserAgent;
                     }
                 }
 
@@ -564,7 +565,7 @@ class BrowserManager {
         });
 
         // Force Firefox User-Agent to bypass Google login restrictions.
-        authWindow.webContents.setUserAgent('Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:119.0) Gecko/20100101 Firefox/119.0');
+        authWindow.webContents.setUserAgent(this.firefoxUserAgent);
 
         this.authPopups.set(provider, authWindow);
 
