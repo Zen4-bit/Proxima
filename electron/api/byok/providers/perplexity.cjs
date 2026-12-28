@@ -46,6 +46,7 @@ function _request(apiKey, body, signal) {
         {
             'Content-Type': 'application/json',
             'Authorization': `Bearer ${apiKey}`,
+            'X-Pplx-Integration': 'proxima',
         },
         body,
         'Perplexity API',
