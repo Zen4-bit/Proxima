@@ -36,7 +36,7 @@ export function register(server, deps) {
                 write: `Write a comprehensive article about: ${input}${detail ? ` in ${detail} style` : ''}`,
                 brainstorm: `Brainstorm creative ideas for: ${input}`,
                 howto: `Step-by-step guide: How to ${input}`,
-                analyze: `Analyze this document: ${input}${detail ? `. Answer: ${detail}` : ''}`,
+                analyze: `Analyze this document: ${input}${detail ? `. Answer: ${detail}` : ''}${body ? `\n\nContent:\n${body}` : ''}`,
                 extract: `Extract ${detail || 'key data'} from: ${body || input}`,
                 improve: `${input}${body ? `\n\nContent:\n${body}` : ''}`,
             };
@@ -134,12 +134,14 @@ export function register(server, deps) {
                 return toolResponse(`=== ${targetProviders[0].toUpperCase()} ===\n${response}`);
             }
 
+            const STAGGER_MS = 1500;
+            const answers = await Promise.all(targetProviders.map(async (name, i) => {
+                if (i > 0) await new Promise((r) => setTimeout(r, i * STAGGER_MS));
+                try { return await smartChat(prompt, name); }
+                catch (e) { return `Error: ${e.message}`; }
+            }));
             const results = {};
-            for (const name of targetProviders) {
-
-                try { results[name] = await smartChat(prompt, name); }
-                catch (e) { results[name] = `Error: ${e.message}`; }
-            }
+            targetProviders.forEach((name, i) => { results[name] = answers[i]; });
 
             let output = '';
             for (const [name, resp] of Object.entries(results)) {

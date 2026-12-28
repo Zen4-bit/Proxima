@@ -8,9 +8,9 @@ Security fixes are provided for the latest released major version.
 
 | Version | Supported |
 |---------|-----------|
-| 5.x     | ✅ |
-| 4.1.x   | ⚠️ Critical fixes only |
-| < 4.1   | ❌ |
+| 6.x     | ✅ |
+| 5.5.x   | ⚠️ Critical fixes only |
+| < 5.5   | ❌ |
 
 ## Threat model (read this first)
 
@@ -19,9 +19,14 @@ providers through your own logged-in browser sessions or your own API keys
 (BYOK), and — in the agent — can execute code and control the machine it runs
 on. Because of that, a few things are **by design and not vulnerabilities**:
 
-- The MCP/IPC TCP channel (`19222`) is gated by a dynamic, cryptographically generated token stored in `ipc-token.json`. The REST/WebSocket (`3210`) and FastAPI (`8500`) servers bind strictly to localhost, enforce loopback-only CORS origin verification, and can be configured with static API keys. All local interfaces exist within the same trust boundary as your terminal.
-- The Proxima Agent executes code and shell commands on the host by design
-  (guarded by the safety gate and permission modes).
+- The MCP/IPC TCP channel (`19222`) is gated by a dynamic, cryptographically generated token stored in `ipc-token.json`. The REST/WebSocket server (`3210`) binds strictly to localhost, enforces loopback-only CORS origin verification, and can be configured with a static API key. All local interfaces exist within the same trust boundary as your terminal.
+- The Proxima Agent executes code and shell commands on the host by design.
+  Each tool group is *Always allow* (the default), *Ask* or *Block*, and risky
+  actions such as deletes, installs or system changes ask in the app first.
+- When the user turns it on, the Proxima Agent link is reachable from the
+  internet: HTTPS, served from the user's PC, behind a long secret path. Anyone
+  who has the link can use the agent, so it is meant to be kept private; it can
+  be regenerated or deleted in the app at any time.
 - Using a provider through your session is equivalent to using it in your
   browser; Proxima does not bypass any provider authentication.
 
@@ -48,7 +53,7 @@ Use **GitHub's private vulnerability reporting**:
    **Report a vulnerability** (GitHub Security Advisories):
    `https://github.com/Zen4-bit/Proxima/security/advisories/new`
 2. Include:
-   - Affected version (`5.5.0`, etc.) and OS.
+   - Affected version (`6.0.0`, etc.) and OS.
    - Component (Electron runtime host / BYOK / MCP / Python agent / SDK / CLI).
    - A clear description and **minimal steps to reproduce** (or a PoC).
    - Impact and any suggested fix.

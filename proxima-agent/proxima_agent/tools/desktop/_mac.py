@@ -30,7 +30,7 @@ class MacDesktop:
         try:
             result = subprocess.run(
                 ["osascript", "-e", script],
-                capture_output=True, text=True, timeout=timeout
+                capture_output=True, text=True, errors="replace", timeout=timeout
             )
             if result.returncode != 0 and result.stderr.strip():
                 raise RuntimeError(result.stderr.strip())
@@ -47,7 +47,7 @@ class MacDesktop:
         try:
             result = subprocess.run(
                 cmd,
-                capture_output=True, text=True, timeout=timeout
+                capture_output=True, text=True, errors="replace", timeout=timeout
             )
             if result.returncode != 0 and result.stderr.strip():
                 raise RuntimeError(result.stderr.strip())
@@ -462,9 +462,31 @@ class MacDesktop:
         time.sleep(0.3)
         return f"Menu: {path}"
 
-    def type_keys(self, keystrokes: str) -> str:
+    def type_keys(self, keystrokes: str, literal: bool = False) -> str:
+        """Shortcuts like 'ctrl+s' (Command+S) or 'tab tab enter' are pressed; other text is typed."""
         self._ensure_connected()
-
+        from ._keys import parse_keys, to_applescript
+        presses = None if literal else parse_keys(keystrokes)
+        if presses:
+            for press in presses:
+                spec = to_applescript(press)
+                if spec is None:
+                    raise RuntimeError(f"keys('{keystrokes}') failed: that key is not available on macOS")
+                kind, value, using = spec
+                mods = (" using {" + ", ".join(using) + "}") if using else ""
+                if kind == "code":
+                    self._run_applescript(f'tell application "System Events" to key code {int(value)}{mods}')
+                else:
+                    script = (
+                        "on run argv\n"
+                        '    tell application "System Events"\n'
+                        f"        keystroke (item 1 of argv){mods}\n"
+                        "    end tell\n"
+                        "end run"
+                    )
+                    self._run_applescript_args(script, value)
+            time.sleep(0.1)
+            return f"Sent keys: {keystrokes}"
         # Map common key names to AppleScript key codes
         key_map = {
             "{ENTER}": ("return", []),
@@ -480,7 +502,7 @@ class MacDesktop:
             "^z": ("z", ["command down"]),
         }
 
-        if keystrokes in key_map:
+        if not literal and keystrokes in key_map:
             key, modifiers = key_map[keystrokes]
             mod_str = " using {" + ", ".join(modifiers) + "}" if modifiers else ""
             if isinstance(key, int):

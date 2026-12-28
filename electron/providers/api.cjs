@@ -113,6 +113,51 @@ function waitForLoad(webContents, timeoutMs = 8000) {
     });
 }
 
+// Above the engines' own 6-minute limit, so it only ends calls on a stuck page.
+const HARD_TIMEOUT_MS = 8 * 60 * 1000;
+
+// These errors must not match the sender's retry patterns: the message may already be posted.
+function _guardPage(webContents, promise, baseProvider, timeoutMs = HARD_TIMEOUT_MS) {
+    return new Promise((resolve, reject) => {
+        let done = false;
+        let timer = null;
+        const cleanup = () => {
+            clearTimeout(timer);
+            try {
+                webContents.removeListener('render-process-gone', onGone);
+                webContents.removeListener('did-start-navigation', onNavigate);
+                webContents.removeListener('destroyed', onDestroyed);
+            } catch (e) { }
+        };
+        const finish = (fn, value) => {
+            if (done) return;
+            done = true;
+            cleanup();
+            fn(value);
+        };
+        const onGone = (_event, details) => finish(reject, new Error(`The ${baseProvider} page stopped (${(details && details.reason) || 'crashed'}) while the answer was being written`));
+        const onDestroyed = () => finish(reject, new Error(`The ${baseProvider} page closed while the answer was being written`));
+        const onNavigate = (event, url, isInPlace, isMainFrame) => {
+            const details = event && typeof event === 'object' && 'isSameDocument' in event ? event : null;
+            const sameDocument = details ? details.isSameDocument : isInPlace;
+            const mainFrame = details ? details.isMainFrame : isMainFrame;
+            // In-page URL changes (a new chat getting its address) are normal.
+            if (mainFrame && !sameDocument) finish(reject, new Error(`The ${baseProvider} page reloaded while the answer was being written`));
+        };
+        timer = setTimeout(() => {
+            abortAPI(baseProvider, webContents).catch(() => { });
+            finish(reject, new Error(`${baseProvider} did not answer within ${Math.round(timeoutMs / 60000)} minutes (timed out)`));
+        }, timeoutMs);
+        if (timer.unref) timer.unref();
+        try {
+            webContents.on('render-process-gone', onGone);
+            webContents.on('did-start-navigation', onNavigate);
+            webContents.once('destroyed', onDestroyed);
+        } catch (e) { }
+        Promise.resolve(promise).then((v) => finish(resolve, v), (e) => finish(reject, e));
+    });
+}
+
 const _lastInjectedMtime = {};
 async function ensureAPI(provider, webContents) {
     if (provider === 'gemini') {
@@ -175,7 +220,7 @@ async function sendViaAPI(provider, webContents, message, attachments = null, on
             await webContents.executeJavaScript(`window.__proximaGeminiStream = { response: '', status: 'init' };`).catch(() => { });
         }
 
-        const apiPromise = webContents.executeJavaScript(executeStr);
+        const apiPromise = _guardPage(webContents, webContents.executeJavaScript(executeStr), baseProvider);
 
         if (onChunk && baseProvider === 'gemini') {
             const streamVar = '__proximaGeminiStream';
@@ -333,5 +378,6 @@ module.exports = {
     setupAutoInject,
     resetConversation,
     clearScriptCache,
-    getProviderModels
+    getProviderModels,
+    _guardPage,
 };

@@ -20,65 +20,120 @@ class ProximaResponse {
     toJSON() { return this._data; }
 }
 
+function _readAppFiles(name) {
+    if (typeof process === 'undefined' || typeof require === 'undefined') return [];
+    const _env = process.env || {};
+    try {
+        const fs = require('fs');
+        const path = require('path');
+        let dirs;
+        if (_env.PROXIMA_DATA_DIR) {
+            dirs = [_env.PROXIMA_DATA_DIR];
+        } else {
+            const home = _env.HOME || require('os').homedir();
+            let base;
+            if (process.platform === 'win32') base = _env.APPDATA || path.join(_env.USERPROFILE || home, 'AppData', 'Roaming');
+            else if (process.platform === 'darwin') base = path.join(home, 'Library', 'Application Support');
+            else base = _env.XDG_CONFIG_HOME || path.join(home, '.config');
+            dirs = [path.join(base, 'Proxima'), path.join(base, 'proxima')];
+        }
+        const found = [];
+        for (const dir of dirs) {
+            const file = path.join(dir, name);
+            try { found.push({ file, at: fs.statSync(file).mtimeMs }); } catch {}
+        }
+        found.sort((x, y) => y.at - x.at);
+        const out = [];
+        for (const { file } of found) {
+            try { out.push(JSON.parse(fs.readFileSync(file, 'utf8'))); } catch {}
+        }
+        return out;
+    } catch {
+        return [];
+    }
+}
+
 function _discoverRestPort() {
     const _env = (typeof process !== 'undefined' && process.env) ? process.env : {};
     if (_env.PROXIMA_REST_PORT || _env.PROXIMA_PORT) {
         const p = parseInt(_env.PROXIMA_REST_PORT || _env.PROXIMA_PORT, 10);
         if (Number.isInteger(p) && p > 0 && p <= 65535) return p;
     }
-    if (typeof process !== 'undefined' && typeof require !== 'undefined') {
-        try {
-            const fs = require('fs');
-            const path = require('path');
-            const candidates = [];
-            if (_env.PROXIMA_DATA_DIR) {
-                candidates.push(path.join(_env.PROXIMA_DATA_DIR, 'rest-port.json'));
-            } else {
-                const home = _env.HOME || '';
-                if (process.platform === 'win32') {
-                    const base = _env.APPDATA || path.join(_env.USERPROFILE || home, 'AppData', 'Roaming');
-                    candidates.push(path.join(base, 'Proxima', 'rest-port.json'), path.join(base, 'proxima', 'rest-port.json'));
-                } else if (process.platform === 'darwin') {
-                    const base = path.join(home, 'Library', 'Application Support');
-                    candidates.push(path.join(base, 'Proxima', 'rest-port.json'), path.join(base, 'proxima', 'rest-port.json'));
-                } else {
-                    const xdg = _env.XDG_CONFIG_HOME || path.join(home, '.config');
-                    candidates.push(path.join(xdg, 'Proxima', 'rest-port.json'), path.join(xdg, 'proxima', 'rest-port.json'));
-                }
-            }
-            const existing = candidates.filter(f => fs.existsSync(f));
-            if (existing.length > 1) {
-                existing.sort((a, b) => {
-                    try { return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs; } catch { return 0; }
-                });
-            }
-            for (const portFilePath of existing) {
-                try {
-                    const data = JSON.parse(fs.readFileSync(portFilePath, 'utf8'));
-                    const p = parseInt(data.port, 10);
-                    if (Number.isInteger(p) && p > 0 && p <= 65535) return p;
-                } catch {}
-            }
-        } catch {}
+    for (const data of _readAppFiles('rest-port.json')) {
+        const p = parseInt(data && data.port, 10);
+        if (Number.isInteger(p) && p > 0 && p <= 65535) return p;
     }
     return 3210;
 }
 
+function _discoverApiKey() {
+    const _env = (typeof process !== 'undefined' && process.env) ? process.env : {};
+    const fromEnv = String(_env.PROXIMA_API_KEY || '').trim();
+    if (fromEnv) return fromEnv;
+    for (const data of _readAppFiles('api-key.json')) {
+        if (data && typeof data.key === 'string' && data.key.trim()) return data.key.trim();
+    }
+    return null;
+}
+
+// Collects an OpenAI-style event stream into one chat.completion object.
+async function _readEventStream(res, onChunk) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let text = '';
+    let id = '';
+    let model = '';
+    let finish = 'stop';
+    let toolCalls = null;
+    const handle = (line) => {
+        if (!line.startsWith('data:')) return;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === '[DONE]') return;
+        let event;
+        try { event = JSON.parse(payload); } catch { return; }
+        if (event.error) throw new Error(event.error.message || 'The answer stream failed');
+        id = event.id || id;
+        model = event.model || model;
+        const choice = (event.choices || [])[0] || {};
+        const delta = choice.delta || {};
+        if (delta.content) {
+            text += delta.content;
+            if (onChunk) onChunk(delta.content);
+        }
+        if (Array.isArray(delta.tool_calls)) toolCalls = (toolCalls || []).concat(delta.tool_calls);
+        if (choice.finish_reason) finish = choice.finish_reason;
+    };
+    for (;;) {
+        const { value, done } = await reader.read();
+        buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = done ? '' : lines.pop();
+        for (const line of lines) handle(line.trim());
+        if (done) break;
+    }
+    const message = { role: 'assistant', content: text };
+    if (toolCalls) message.tool_calls = toolCalls;
+    return { id, model, object: 'chat.completion', choices: [{ index: 0, message, finish_reason: finish }] };
+}
+
 class Proxima {
 
-    constructor({ baseUrl = null, apiKey = null, model = 'auto', timeout = 120000, maxRetries = 3 } = {}) {
+    // The default timeout matches Proxima's 6-minute answer limit.
+    constructor({ baseUrl = null, apiKey = null, model = 'auto', timeout = 360000, maxRetries = 3 } = {}) {
         const port = _discoverRestPort();
-        this.baseUrl = (baseUrl || `http://localhost:${port}`).replace(/\/$/, '');
+        this.baseUrl = (baseUrl || `http://127.0.0.1:${port}`).replace(/\/$/, '');
         this.defaultModel = model;
         this.timeout = timeout;
         this.maxRetries = maxRetries;
         this.headers = { 'Content-Type': 'application/json' };
-        if (apiKey) this.headers['Authorization'] = `Bearer ${apiKey}`;
+        const key = apiKey || _discoverApiKey();
+        if (key) this.headers['Authorization'] = `Bearer ${key}`;
     }
 
 
     async chat(message = '', options = {}) {
-        const { model, thinking_level, thinkingLevel, reasoning_effort, ...rest } = options;
+        const { model, thinking_level, thinkingLevel, reasoning_effort, onChunk, ...rest } = options;
         const body = {
             model: model || this.defaultModel,
             ...rest
@@ -88,7 +143,7 @@ class Proxima {
         if (reasoning_effort) body.reasoning_effort = reasoning_effort;
         if (message) body.message = message;
 
-        return this._post('/v1/chat/completions', body);
+        return this._post('/v1/chat/completions', body, onChunk || null);
     }
 
 
@@ -129,8 +184,11 @@ class Proxima {
                 }
             } catch (err) {
                 if (err.name === 'AbortError') {
-                    lastError = new Error(`Request to ${url} timed out after ${timeoutMs}ms`);
-                } else if (err.code === 'ECONNREFUSED' || err.cause?.code === 'ECONNREFUSED' || err.message.includes('fetch failed')) {
+                    // Not retried: the request may still be running, so a retry could send it twice.
+                    throw new Error(`Request to ${url} timed out after ${timeoutMs}ms`);
+                }
+                // Only ECONNREFUSED is retried: the request never reached the server.
+                if (err.code === 'ECONNREFUSED' || err.cause?.code === 'ECONNREFUSED') {
                     lastError = new Error(
                         `Cannot connect to Proxima at ${this.baseUrl}. ` +
                         `Is the Proxima app running? (attempt ${attempt + 1}/${this.maxRetries})`
@@ -158,7 +216,7 @@ class Proxima {
         return `${base}${ep}`;
     }
 
-    async _post(endpoint, body) {
+    async _post(endpoint, body, onChunk = null) {
         const res = await this._fetchWithRetry(this._endpointUrl(endpoint), {
             method: 'POST',
             headers: this.headers,
@@ -169,6 +227,8 @@ class Proxima {
             const err = await res.json().catch(() => ({}));
             throw new Error(err.error?.message || `API error: ${res.status}`);
         }
+        const type = (res.headers && typeof res.headers.get === 'function' && res.headers.get('content-type')) || '';
+        if (type.includes('text/event-stream')) return new ProximaResponse(await _readEventStream(res, onChunk));
         return new ProximaResponse(await res.json());
     }
 
@@ -178,14 +238,19 @@ class Proxima {
             headers: this.headers,
             body: JSON.stringify(body)
         }, 30000);
-        return res.json();
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error?.message || `API error: ${res.status}`);
+        return data;
     }
 
     async _get(endpoint) {
         const res = await this._fetchWithRetry(this._endpointUrl(endpoint), {
             headers: this.headers
         }, 30000);
-        if (!res.ok) throw new Error(`API error: ${res.status}`);
+        if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            throw new Error(err.error?.message || `API error: ${res.status}`);
+        }
         return res.json();
     }
 }

@@ -1,28 +1,26 @@
-"""Tests for proxima_agent.brain.state — the environment state probe.
-
-The browser/desktop probes are runtime-bound (CDP/OS). We test the pure,
-deterministic paths: _cdp_alive is patched so no real Chrome is contacted or
-launched, and the workspace dir is redirected to a temp dir. Assertions cover
-probe_system output, the "not connected" browser fast-path, and probe_all
-composition.
-"""
+"""Tests for proxima_agent.tools.state_probe — the environment state probe."""
 import os
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from proxima_agent.brain import state
+from proxima_agent.tools import state_probe as state
 
 
 class TestProbeSystem(unittest.TestCase):
-    def test_reports_os_cwd_and_recent_files(self):
+    def test_reports_os_working_folder_and_recent_files(self):
+        before = os.getcwd()
         with tempfile.TemporaryDirectory() as tmp:
             with open(os.path.join(tmp, "recent.txt"), "w") as f:
                 f.write("x")
-            with patch("proxima_agent.config.get_workspace_dir", return_value=tmp):
+            os.chdir(tmp)
+            try:
+                expected = os.getcwd()
                 out = state.probe_system()
+            finally:
+                os.chdir(before)
         self.assertIn("OS:", out)
-        self.assertIn("CWD:", out)
+        self.assertIn(f"Working folder: {expected}", out)
         self.assertIn("recent.txt", out)
 
 

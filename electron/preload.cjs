@@ -38,6 +38,12 @@ contextBridge.exposeInMainWorld('agentHub', {
     setFileReferenceEnabled: (enabled) => ipcRenderer.invoke('set-file-reference-enabled', enabled),
     getFileReferenceEnabled: () => ipcRenderer.invoke('get-file-reference-enabled'),
 
+    windowShortcutStatus: () => ipcRenderer.invoke('window-shortcut-status'),
+    windowShortcutSet: (keys) => ipcRenderer.invoke('window-shortcut-set', keys),
+    windowShortcutClear: () => ipcRenderer.invoke('window-shortcut-clear'),
+    windowShortcutPause: () => ipcRenderer.invoke('window-shortcut-pause'),
+    windowShortcutResume: () => ipcRenderer.invoke('window-shortcut-resume'),
+
     setRestApiEnabled: (enabled) => ipcRenderer.invoke('set-rest-api-enabled', enabled),
     getRestApiEnabled: () => ipcRenderer.invoke('get-rest-api-enabled'),
 
@@ -65,6 +71,21 @@ contextBridge.exposeInMainWorld('agentHub', {
     installCli: () => ipcRenderer.invoke('install-cli'),
     uninstallCli: () => ipcRenderer.invoke('uninstall-cli'),
     isCliInstalled: () => ipcRenderer.invoke('is-cli-installed'),
+
+    remoteAgentStatus: () => ipcRenderer.invoke('remote-agent-status'),
+    remoteAgentEnable: () => ipcRenderer.invoke('remote-agent-enable'),
+    remoteAgentDisable: () => ipcRenderer.invoke('remote-agent-disable'),
+    remoteAgentRegenerate: () => ipcRenderer.invoke('remote-agent-regenerate'),
+    remoteAgentRetry: () => ipcRenderer.invoke('remote-agent-retry'),
+    remoteAgentDelete: () => ipcRenderer.invoke('remote-agent-delete'),
+    remoteAgentSetPermission: (category, value) => ipcRenderer.invoke('remote-agent-set-permission', category, value),
+    remoteAgentSetRisk: (risk, allowed) => ipcRenderer.invoke('remote-agent-set-risk', risk, allowed),
+    remoteAgentAnswer: (id, decision) => ipcRenderer.invoke('remote-agent-answer', id, decision),
+    remoteAgentClearActivity: () => ipcRenderer.invoke('remote-agent-clear-activity'),
+    onRemoteAgentEvent: (callback) => {
+        ipcRenderer.removeAllListeners('remote-agent-event');
+        ipcRenderer.on('remote-agent-event', (event, data) => callback(data));
+    },
 
     onProviderNavigated: (callback) => {
         ipcRenderer.removeAllListeners('provider-navigated');

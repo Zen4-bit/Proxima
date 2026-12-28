@@ -10,6 +10,34 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from ..system import proc_tree
+
+
+def _run(cmd, timeout=30):
+    """Runs a checker with UTF-8 output; on timeout its whole process tree is stopped."""
+    r = proc_tree.run(cmd, timeout=timeout, encoding="utf-8")
+    if r.timed_out:
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    return r
+
+
+def _py_module(name, *args):
+    """python -P -m <name>: -P keeps project files from shadowing the tool."""
+    return [sys.executable, "-P", "-m", name, *args]
+
+
+def _node_tool(path, package, entry):
+    """The project's own copy of a Node tool (eslint, typescript), run with node directly."""
+    node = shutil.which("node")
+    if not node:
+        return None
+    folder = Path(path).resolve().parent
+    for parent in (folder, *folder.parents):
+        script = parent / "node_modules" / package / entry
+        if script.is_file():
+            return [node, str(script)]
+    return None
+
 
 def syntax_check(path):
     """Checks Python file for syntax errors."""
@@ -37,14 +65,13 @@ def _resolve_ruff():
     if _RUFF_CMD != "unresolved":
         return _RUFF_CMD
     _RUFF_CMD = None
-    candidates = [[sys.executable, "-m", "ruff"]]
+    candidates = [_py_module("ruff")]
     exe = shutil.which("ruff")
     if exe:
         candidates.append([exe])
     for base in candidates:
         try:
-            r = subprocess.run(base + ["--version"], capture_output=True,
-                               text=True, timeout=10)
+            r = _run(base + ["--version"], timeout=10)
             if r.returncode == 0:
                 _RUFF_CMD = base
                 break
@@ -62,7 +89,7 @@ def _run_ruff(path, results, fix=False):
     if fix:
         cmd.append("--fix")
     try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        r = _run(cmd, timeout=60)
     except (subprocess.TimeoutExpired, OSError):
         return False
     out = (r.stdout or "").strip()
@@ -78,29 +105,26 @@ def _run_ruff(path, results, fix=False):
 def _run_pyflakes_pylint(path, results):
     """Runs pyflakes and pylint as fallback linters."""
     try:
-        r = subprocess.run(
-            [sys.executable, "-m", "pyflakes", path],
-            capture_output=True, text=True, timeout=30
-        )
+        r = _run(_py_module("pyflakes", path), timeout=30)
         if r.stdout.strip():
             results.append(f"Pyflakes issues:\n{r.stdout.strip()}")
         elif r.returncode == 0:
             results.append("✓ Pyflakes: clean")
         else:
             results.append("⚠ Python linter not available — lint NOT verified (pip install ruff)")
-    except FileNotFoundError:
+    except (FileNotFoundError, OSError):
         results.append("⚠ Python linter not available — lint NOT verified (pip install ruff)")
     except subprocess.TimeoutExpired:
         results.append("⚠ Pyflakes timed out — lint NOT verified")
 
     try:
-        cmd = [sys.executable, "-m", "pylint", "--errors-only", "--disable=C,R,W", path]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        cmd = _py_module("pylint", "--errors-only", "--disable=C,R,W", path)
+        r = _run(cmd, timeout=60)
         if r.stdout.strip() and "Your code has been rated" not in r.stdout:
             errors = [l for l in r.stdout.strip().split("\n") if l.strip() and "rated" not in l]
             if errors:
-                results.append(f"Pylint errors:\n" + "\n".join(errors[:20]))
-    except (FileNotFoundError, subprocess.TimeoutExpired):
+                results.append("Pylint errors:\n" + "\n".join(errors[:20]))
+    except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
         pass
 
 
@@ -120,45 +144,45 @@ def lint(path, fix=False):
     
     elif ext in (".js", ".mjs", ".cjs"):
         try:
-            r = subprocess.run(
-                ["node", "--check", path],
-                capture_output=True, text=True, timeout=15
-            )
+            r = _run(["node", "--check", path], timeout=15)
             if r.returncode == 0:
                 results.append("✓ Node syntax: OK")
             else:
                 results.append(f"✗ Node syntax error:\n{r.stderr.strip()}")
-        except FileNotFoundError:
+        except (FileNotFoundError, OSError):
             results.append("⚠ Node.js not found — skipping syntax check")
+        except subprocess.TimeoutExpired:
+            results.append("⚠ Node syntax check timed out")
 
-        if shutil.which("npx"):
+        eslint = _node_tool(path, "eslint", os.path.join("bin", "eslint.js"))
+        if eslint:
             try:
-                cmd = ["npx", "--no-install", "eslint", path, "--no-eslintrc", "--rule", '{"no-undef": "error", "no-unused-vars": "warn"}']
-                if fix:
-                    cmd.append("--fix")
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                cmd = eslint + [path] + (["--fix"] if fix else [])
+                r = _run(cmd, timeout=90)
                 if r.stdout.strip():
-                    results.append(f"ESLint:\n{r.stdout.strip()[:1000]}")
+                    results.append(f"ESLint:\n{r.stdout.strip()[:1500]}")
                 elif r.returncode == 0:
                     results.append("✓ ESLint: clean")
-            except (FileNotFoundError, subprocess.TimeoutExpired):
+                elif r.stderr.strip():
+                    results.append(f"⚠ ESLint could not check this file: {r.stderr.strip()[:300]}")
+            except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
                 pass
 
     elif ext in (".ts", ".tsx"):
-        if shutil.which("npx"):
+        tsc = _node_tool(path, "typescript", os.path.join("bin", "tsc"))
+        if tsc:
             try:
-                r = subprocess.run(
-                    ["npx", "--no-install", "tsc", "--noEmit", "--pretty", path],
-                    capture_output=True, text=True, timeout=30
-                )
+                r = _run(tsc + ["--noEmit", "--pretty", "false", path], timeout=120)
                 if r.returncode == 0:
                     results.append("✓ TypeScript: no errors")
                 else:
-                    results.append(f"✗ TypeScript errors:\n{r.stdout.strip()[:1500]}")
-            except (FileNotFoundError, subprocess.TimeoutExpired):
+                    results.append(f"✗ TypeScript errors:\n{(r.stdout or r.stderr).strip()[:1500]}")
+            except (FileNotFoundError, OSError):
                 results.append("⚠ tsc not found")
+            except subprocess.TimeoutExpired:
+                results.append("⚠ TypeScript check timed out")
         else:
-            results.append("⚠ tsc not found (npx unavailable)")
+            results.append("⚠ TypeScript is not installed in this project (node_modules/typescript), so types were not checked")
     
     elif ext in (".json",):
         try:
@@ -280,10 +304,7 @@ def _run_js_parser(path):
     if not parser.exists() or shutil.which("node") is None:
         return None
     try:
-        r = subprocess.run(
-            ["node", str(parser), path, "50000"],
-            capture_output=True, text=True, timeout=30
-        )
+        r = _run(["node", str(parser), path, "50000"], timeout=30)
         if r.returncode != 0 or not r.stdout.strip():
             return None
         return json.loads(r.stdout)

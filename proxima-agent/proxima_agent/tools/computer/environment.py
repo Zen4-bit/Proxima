@@ -288,7 +288,7 @@ def _get_process_name_mac(handle: int) -> str:
             ["osascript", "-e",
              'tell application "System Events" to get name of first process '
              'whose frontmost is true'],
-            capture_output=True, text=True, timeout=3
+            capture_output=True, text=True, errors="replace", timeout=3
         )
         return result.stdout.strip() or "unknown"
     except Exception:
@@ -301,7 +301,7 @@ def _get_process_name_linux(handle: int) -> str:
         # Get PID from window ID using xdotool
         result = subprocess.run(
             ["xdotool", "getwindowpid", str(handle)],
-            capture_output=True, text=True, timeout=3
+            capture_output=True, text=True, errors="replace", timeout=3
         )
         pid = result.stdout.strip()
         if pid:

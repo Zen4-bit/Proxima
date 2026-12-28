@@ -23,7 +23,10 @@ node scripts/prepare-offline-python.mjs
 ```
 
 This downloads the matching standalone Python and builds the wheelhouse for the
-current OS+arch. Then build as usual (`npm run build:win` / `build:mac` /
+current OS+arch. The download is checked against the release's published SHA-256
+list, and the script ends by installing the agent from the bundle with no
+internet, so a missing package shows up before the build, not on a user's PC.
+`PROXIMA_OFFLINE_PYTHON=3.12` picks another Python (default 3.13; 3.11 or newer). Then build as usual (`npm run build:win` / `build:mac` /
 `build:linux`). Run it on the same OS/arch you are building for — wheels and the
 Python runtime are platform-specific and cannot be cross-built.
 

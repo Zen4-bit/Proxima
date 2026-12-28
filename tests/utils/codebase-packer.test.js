@@ -121,6 +121,16 @@ test('packCodebase: success returns markdown, metrics, and secret warnings', () 
     assert.ok(res.packed.includes('Security Warnings'));
 });
 
+test('packCodebase: secret values never appear in the packed text', () => {
+    const root = makeTree();
+    fs.writeFileSync(path.join(root, 'leak.js'), 'const key = "AKIAIOSFODNN7EXAMPLE";\nconst ok = 1;\n');
+    const res = packCodebase(root);
+    assert.equal(res.success, true);
+    assert.ok(!res.packed.includes('AKIAIOSFODNN7EXAMPLE'));
+    assert.ok(res.packed.includes('const key = "[REDACTED]";'));
+    assert.ok(res.packed.includes('const ok = 1;'));
+});
+
 
 
 test('grepContent: returns line-numbered matches', () => {

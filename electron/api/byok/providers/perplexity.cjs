@@ -5,13 +5,17 @@
 
 const { postJson } = require('./_http.cjs');
 const { API_ENDPOINTS, MAX_TOKENS, resolveModel } = require('../models.cjs');
+const { contentToText } = require('./_content.cjs');
 
 async function call(apiKey, messageOrMessages, options = {}) {
     const model = resolveModel('perplexity', null, options.modelId || null);
 
+    // Perplexity accepts text only, and tool messages are not supported.
     const messages = Array.isArray(messageOrMessages)
-        ? messageOrMessages.map(m => ({ ...m }))
-        : [{ role: 'user', content: messageOrMessages }];
+        ? messageOrMessages
+            .filter(m => m.role !== 'tool')
+            .map(m => ({ role: m.role, content: contentToText(m.content) }))
+        : [{ role: 'user', content: contentToText(messageOrMessages) }];
 
     const body = JSON.stringify({
         model,
@@ -20,7 +24,7 @@ async function call(apiKey, messageOrMessages, options = {}) {
     });
 
     const start = Date.now();
-    const response = await _request(apiKey, body);
+    const response = await _request(apiKey, body, options.signal);
     const elapsed = Date.now() - start;
 
     const text = response.choices?.[0]?.message?.content || '';
@@ -36,7 +40,7 @@ async function call(apiKey, messageOrMessages, options = {}) {
     return { text, toolCalls: null, model: usedModel, responseTimeMs: elapsed };
 }
 
-function _request(apiKey, body) {
+function _request(apiKey, body, signal) {
     return postJson(
         API_ENDPOINTS.perplexity,
         {
@@ -45,6 +49,7 @@ function _request(apiKey, body) {
         },
         body,
         'Perplexity API',
+        { signal },
     );
 }
 

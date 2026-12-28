@@ -2,13 +2,17 @@
 // OpenAI-compatible HTTP gateway for session and BYOK providers with key auth and CSRF protection.
 
 const http = require('http');
+const net = require('net');
 const { URL } = require('url');
-const { spawn } = require('child_process');
-const fs = require('fs');
+const crypto = require('crypto');
+const _fs = require('fs');
+const _path = require('path');
 const { initWebSocket, closeWebSocket } = require('./ws-server.cjs');
 const { scrapeUrl } = require('../../src/tools/web-scraper.cjs');
 const { searchDDG, formatResultsMarkdown } = require('../../src/tools/ddg-search.cjs');
+const userData = require('../../src/utils/user-data.cjs');
 const { buildToolCallingPrompt, parseToolCallResponse, formatToolCallResponse } = require('./tool-calling.cjs');
+const { contentToText } = require('./byok/providers/_content.cjs');
 
 const byok = require('./byok/index.cjs');
 
@@ -18,60 +22,32 @@ const { getCLIDocsPage } = require('./pages/cli.cjs');
 const { getWSDocsPage } = require('./pages/ws.cjs');
 
 const REST_PORT = parseInt(process.env.PROXIMA_REST_PORT) || 3210;
-const VERSION = '5.5.0';
+const VERSION = (() => { try { return require('../../package.json').version; } catch { return '0.0.0'; } })();
 const API_PREFIX = '/v1';
 
 const MODEL_ALIASES = {
-    'chatgpt': 'chatgpt', 'chatgpt-latest': 'chatgpt', 'gpt': 'chatgpt', 'openai': 'chatgpt',
-    'chatgpt:auto': 'chatgpt:auto', 'chatgpt:thinking': 'chatgpt:thinking', 'chatgpt:reasoning': 'chatgpt:thinking',
-    'chatgpt:instant': 'chatgpt:instant', 'chatgpt:mini': 'chatgpt:mini',
+    'chatgpt': 'chatgpt', 'gpt': 'chatgpt', 'openai': 'chatgpt',
     'claude': 'claude', 'claude-latest': 'claude', 'anthropic': 'claude', 'sonnet': 'claude', 'opus': 'claude', 'haiku': 'claude',
-    'gemini': 'gemini', 'gemini-pro': 'gemini:pro', 'google': 'gemini', 'bard': 'gemini',
+    'google': 'gemini', 'bard': 'gemini',
     'perplexity': 'perplexity', 'pplx': 'perplexity', 'sonar': 'perplexity',
     'auto': 'auto', 'all': 'all'
 };
 
 let handleMCPRequest = null;
 let getEnabledProvidersList = null;
+let getFileReferenceEnabled = null;
 let httpServer = null;
+let ipv6Listener = null;
 
-const crypto = require('crypto');
-const _fs = require('fs');
-const _path = require('path');
+const FILE_READING_OFF = 'Reading files is turned off in Proxima (Settings → General → "Let coding tools read your files").';
+
+function fileReadingAllowed() {
+    if (typeof getFileReferenceEnabled !== 'function') return true;
+    try { return getFileReferenceEnabled() !== false; } catch { return true; }
+}
 
 function getUserDataPath() {
-    if (process.env.PROXIMA_DATA_DIR) {
-        return process.env.PROXIMA_DATA_DIR;
-    }
-    try {
-        const { app } = require('electron');
-        if (app && app.getPath) return app.getPath('userData');
-    } catch {}
-    const os = require('os');
-    const home = process.env.HOME || os.homedir();
-    let base;
-    if (process.platform === 'win32') {
-        base = process.env.APPDATA || _path.join(home, 'AppData', 'Roaming');
-    } else if (process.platform === 'darwin') {
-        base = _path.join(home, 'Library', 'Application Support');
-    } else {
-        base = process.env.XDG_CONFIG_HOME || _path.join(home, '.config');
-    }
-    const packagedDir = _path.join(base, 'Proxima');
-    const devDir = _path.join(base, 'proxima');
-    try {
-        if (_fs.existsSync(base)) {
-            const entries = _fs.readdirSync(base);
-            const hasPackaged = entries.includes('Proxima');
-            const hasDev = entries.includes('proxima');
-            if (hasPackaged && !hasDev) return packagedDir;
-            if (hasDev && !hasPackaged) return devDir;
-            if (hasPackaged && hasDev) {
-                return _fs.statSync(packagedDir).mtimeMs > _fs.statSync(devDir).mtimeMs ? packagedDir : devDir;
-            }
-        }
-    } catch {}
-    return devDir;
+    return userData.getAppUserDataDir();
 }
 
 function getApiKeyPath() {
@@ -113,11 +89,17 @@ function revokeApiKey() {
     catch (e) { return false; }
 }
 
+function _sameSecret(given, expected) {
+    const a = Buffer.from(String(given));
+    const b = Buffer.from(String(expected));
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 function validateToken(token) {
     const keyData = loadApiKey();
     if (!keyData) return true;
     if (!token) return false;
-    if (token === keyData.key) {
+    if (_sameSecret(token, keyData.key)) {
         keyData.lastUsed = new Date().toISOString();
         keyData.totalUses = (keyData.totalUses || 0) + 1;
         if ((keyData.totalUses % 20) === 0) saveApiKey(keyData);
@@ -126,20 +108,20 @@ function validateToken(token) {
     return false;
 }
 
-function validateApiKey(req) {
-    const token = (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '').trim();
-    return validateToken(token);
+function _requestToken(req) {
+    const bearer = (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '').trim();
+    return bearer || String(req.headers['x-api-key'] || '').trim();
 }
 
-// WebSocket handshake auth
+function validateApiKey(req) {
+    return validateToken(_requestToken(req));
+}
+
+// Browsers cannot set WebSocket headers, so the key may also come as ?api_key=.
 function isWsAuthorized(req, url) {
     const keyData = loadApiKey();
     if (!keyData) return true;
-
-    const origin = req.headers['origin'];
-    if (origin && isAllowedOrigin(req)) return true;
-
-    let token = (req.headers['authorization'] || '').replace(/^Bearer\s+/i, '').trim();
+    let token = _requestToken(req);
     if (!token && url && url.searchParams) {
         token = (url.searchParams.get('api_key') || url.searchParams.get('key') || '').trim();
     }
@@ -148,10 +130,6 @@ function isWsAuthorized(req, url) {
 
 function getApprovedOrigins() {
     const list = new Set();
-    const webPort = parseInt(process.env.PROXIMA_WEB_PORT, 10) || 8500;
-    list.add(`http://localhost:${webPort}`);
-    list.add(`http://127.0.0.1:${webPort}`);
-    list.add(`http://[::1]:${webPort}`);
 
     if (process.env.PROXIMA_ALLOWED_ORIGINS) {
         for (const item of process.env.PROXIMA_ALLOWED_ORIGINS.split(',')) {
@@ -204,6 +182,20 @@ function isAllowedOrigin(req) {
     }
 }
 
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+// DNS-rebinding guard: only loopback or configured Host names pass.
+function isAllowedHost(req) {
+    const raw = String(req.headers['host'] || '').trim().toLowerCase();
+    if (!raw) return true;
+    let host = raw.startsWith('[') ? raw.slice(0, raw.indexOf(']') + 1) : raw.split(':')[0];
+    // Normalizes equivalent forms such as [0:0:0:0:0:0:0:1] and 127.1.
+    try { host = new URL(`http://${host}`).hostname; } catch { }
+    if (LOOPBACK_HOSTS.has(host)) return true;
+    const extra = (process.env.PROXIMA_ALLOWED_HOSTS || '').split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
+    return extra.includes(host);
+}
+
 function corsHeaders(req) {
     const origin = req.headers['origin'];
     const allowOrigin = (origin && isAllowedOrigin(req)) ? origin : 'http://localhost';
@@ -251,6 +243,7 @@ function getFormattedStats() {
 function initRestAPI(config) {
     handleMCPRequest = config.handleMCPRequest;
     getEnabledProvidersList = config.getEnabledProviders;
+    getFileReferenceEnabled = config.getFileReferenceEnabled || null;
 }
 
 function parseBody(req) {
@@ -299,6 +292,7 @@ function getEnabled() {
     }
     return getEnabledProvidersList ? getEnabledProvidersList() : [];
 }
+
 function resolveModel(m) {
     if (!m) return 'auto';
     const clean = String(m).trim();
@@ -308,7 +302,7 @@ function resolveModel(m) {
     }
 
     const lower = clean.toLowerCase();
-    
+
     if (lower.startsWith('chatgpt:')) {
         const sub = lower.split(':')[1];
         if (sub === 'auto' || sub === 'default') return 'chatgpt:auto';
@@ -329,28 +323,17 @@ function resolveModel(m) {
     }
 
     if (lower.startsWith('gemini:')) {
-        const sub = lower.slice('gemini:'.length);
-        return 'gemini:' + sub;
+        return 'gemini:' + lower.slice('gemini:'.length);
     }
-    
-    if (lower === 'latest') {
-        return 'gemini:latest';
+
+    if (['latest', 'flash', 'pro', 'argon'].includes(lower)) {
+        return 'gemini:' + lower;
     }
-    if (lower === 'flash') {
-        return 'gemini:flash';
-    }
-    if (lower === 'pro') {
-        return 'gemini:pro';
-    }
-    if (lower === 'argon') {
-        return 'gemini:argon';
-    }
-    
+
     if (lower.startsWith('gemini-')) {
-        const suffix = lower.slice('gemini-'.length);
-        return 'gemini:' + suffix;
+        return 'gemini:' + lower.slice('gemini-'.length);
     }
-    
+
     if (lower === 'gemini') {
         return 'gemini:auto';
     }
@@ -358,69 +341,69 @@ function resolveModel(m) {
     return MODEL_ALIASES[lower] || lower;
 }
 
+function _parseResolved(resolvedStr) {
+    let baseProvider, gemini = null, chatgpt = null, byokModelId = null;
+
+    if (resolvedStr.includes('@')) {
+        const atIdx = resolvedStr.indexOf('@');
+        baseProvider = resolvedStr.substring(0, atIdx);
+        byokModelId = resolvedStr.substring(atIdx + 1);
+    } else {
+        const parts = resolvedStr.split(':');
+        baseProvider = parts[0];
+        if (baseProvider === 'gemini') gemini = parts.slice(1).join(':') || null;
+        if (baseProvider === 'chatgpt') {
+            chatgpt = parts.slice(1).join(':') || null;
+            gemini = chatgpt; // .gemini is also read as the generic engine slot
+        }
+    }
+
+    return { baseProvider, gemini, chatgpt, byokModelId };
+}
+
+function _item(resolvedStr) {
+    const parsed = _parseResolved(resolvedStr);
+    return { label: resolvedStr, provider: parsed.baseProvider, ...parsed };
+}
+
+function _shape(mode, items) {
+    return {
+        mode,
+        items,
+        providers: items.map((i) => i.provider),
+        gemini: items[0] ? items[0].gemini : null,
+        geminis: items.map((i) => i.gemini),
+        chatgpt: items[0] ? items[0].chatgpt : null,
+        chatgpts: items.map((i) => i.chatgpt),
+        byokModelId: items[0] ? items[0].byokModelId : null,
+        byokModelIds: items.map((i) => i.byokModelId),
+    };
+}
+
 function resolveModels(modelField, byokKey = null) {
     const enabled = getEnabled();
-
-    function _parseResolved(resolvedStr) {
-        let baseProvider, gemini = null, chatgpt = null, byokModelId = null;
-
-        if (resolvedStr.includes('@')) {
-            const atIdx = resolvedStr.indexOf('@');
-            baseProvider = resolvedStr.substring(0, atIdx);
-            byokModelId = resolvedStr.substring(atIdx + 1);
-        } else {
-            const parts = resolvedStr.split(':');
-            baseProvider = parts[0];
-            if (baseProvider === 'gemini') gemini = parts.slice(1).join(':') || null;
-            if (baseProvider === 'chatgpt') {
-                chatgpt = parts.slice(1).join(':') || null;
-                gemini = parts.slice(1).join(':') || null; // Backward compatibility with callers treating .gemini as generic engine slot
-            }
-        }
-
-        return { baseProvider, gemini, chatgpt, byokModelId };
-    }
+    const usable = (provider) => enabled.includes(provider) || (byokKey && byok.keys.VALID_PROVIDERS.includes(provider));
 
     if (Array.isArray(modelField)) {
-        const _seen = new Set();
-        const resolved = modelField.map(m => {
-            const resolvedStr = resolveModel(m);
-            const parsed = _parseResolved(resolvedStr);
-            return { resolvedStr, ...parsed };
-        }).filter(item => {
-            return item.baseProvider !== 'auto' && item.baseProvider !== 'all' && 
-                (enabled.includes(item.baseProvider) || (byokKey && byok.keys.VALID_PROVIDERS.includes(item.baseProvider)));
-        }).filter(item => {
-            if (_seen.has(item.resolvedStr)) return false;
-            _seen.add(item.resolvedStr);
-            return true;
-        });
-        if (resolved.length === 0) return { mode: 'error', providers: [], error: `None of [${modelField.join(', ')}] available` };
-        const geminis = resolved.map(r => r.gemini);
-        const chatgpts = resolved.map(r => r.chatgpt);
-        const byokModelIds = resolved.map(r => r.byokModelId);
-        return {
-            mode: resolved.length === 1 ? 'single' : 'multi',
-            providers: resolved.map(r => r.baseProvider),
-            gemini: geminis[0] || null,
-            geminis,
-            chatgpt: chatgpts[0] || null,
-            chatgpts,
-            byokModelId: byokModelIds[0] || null,
-            byokModelIds,
-        };
+        const seen = new Set();
+        const items = modelField
+            .map((m) => _item(resolveModel(m)))
+            .filter((i) => i.provider !== 'auto' && i.provider !== 'all' && usable(i.provider))
+            .filter((i) => (seen.has(i.label) ? false : seen.add(i.label)));
+        if (items.length === 0) return { mode: 'error', providers: [], items: [], error: `None of [${modelField.join(', ')}] available` };
+        return _shape(items.length === 1 ? 'single' : 'multi', items);
     }
     const resolved = resolveModel(modelField);
-    if (resolved === 'all') return { mode: 'all', providers: enabled, gemini: null, geminis: enabled.map(() => null), chatgpt: null, chatgpts: enabled.map(() => null), byokModelId: null, byokModelIds: enabled.map(() => null) };
+    if (resolved === 'all') {
+        return _shape('all', enabled.map((p) => ({ label: p, provider: p, baseProvider: p, gemini: null, chatgpt: null, byokModelId: null })));
+    }
     if (resolved === 'auto') {
         const best = pickBestProvider();
-        return best ? { mode: 'single', providers: [best], gemini: null, geminis: [null], chatgpt: null, chatgpts: [null], byokModelId: null, byokModelIds: [null] } : { mode: 'error', providers: [], error: 'No providers available' };
+        return best ? _shape('single', [_item(best)]) : { mode: 'error', providers: [], items: [], error: 'No providers available' };
     }
-    const parsed = _parseResolved(resolved);
-    if (enabled.includes(parsed.baseProvider) || (byokKey && byok.keys.VALID_PROVIDERS.includes(parsed.baseProvider))) {
-        return { mode: 'single', providers: [parsed.baseProvider], gemini: parsed.gemini, geminis: [parsed.gemini], chatgpt: parsed.chatgpt, chatgpts: [parsed.chatgpt], byokModelId: parsed.byokModelId, byokModelIds: [parsed.byokModelId] };
-    }
-    return { mode: 'error', providers: [], error: `"${modelField}" not available. Enabled: ${enabled.join(', ')}` };
+    const item = _item(resolved);
+    if (usable(item.provider)) return _shape('single', [item]);
+    return { mode: 'error', providers: [], items: [], error: `"${modelField}" not available. Enabled: ${enabled.join(', ')}` };
 }
 
 // Skip degraded providers
@@ -434,12 +417,15 @@ function _isDegraded(providerName) {
 function pickBestProvider(preferred) {
     const enabled = getEnabled();
     if (preferred && preferred !== 'auto') {
-        // Normalize provider name
         let base = String(preferred).toLowerCase().trim();
         if (base.includes('@')) base = base.slice(0, base.indexOf('@'));
         else if (base.includes(':')) base = base.slice(0, base.indexOf(':'));
         if (['latest', 'flash', 'pro', 'argon'].includes(base) || base.startsWith('gemini')) {
             base = 'gemini';
+        } else if (base.startsWith('gpt-') || base.startsWith('chatgpt')) {
+            base = 'chatgpt';
+        } else if (MODEL_ALIASES[base] && MODEL_ALIASES[base] !== 'auto' && MODEL_ALIASES[base] !== 'all') {
+            base = MODEL_ALIASES[base];
         }
         return enabled.includes(base) ? base : null;
     }
@@ -455,28 +441,43 @@ function pickBestProvider(preferred) {
 
 function extractMessage(body) {
     if (body.messages && Array.isArray(body.messages)) {
-        const userMsgs = body.messages.filter(m => m.role === 'user');
-        if (userMsgs.length > 0) return userMsgs[userMsgs.length - 1].content;
+        const userMsgs = body.messages.filter(m => m && m.role === 'user');
+        if (userMsgs.length > 0) {
+            const text = contentToText(userMsgs[userMsgs.length - 1].content).trim();
+            return text || null;
+        }
     }
-    return body.message || body.query || body.prompt || body.content || body.text || body.question || null;
+    const direct = body.message || body.query || body.prompt || body.content || body.text || body.question || null;
+    if (direct == null) return null;
+    return contentToText(direct).trim() || null;
 }
 
-async function queryProvider(provider, messageOrMessages, filePath = null, gemini = null, onChunk = null, conversationId = null, byokKey = null, tools = null, byokModelId = null, chatgpt = null, thinking_level = null) {
+// Web chats keep their own history, so system text is sent only on the first turn.
+function buildSessionPrompt(body, message) {
+    const msgs = Array.isArray(body && body.messages) ? body.messages : [];
+    if (msgs.some((m) => m && m.role === 'assistant')) return message;
+    const system = msgs.filter((m) => m && (m.role === 'system' || m.role === 'developer')).map((m) => contentToText(m.content).trim()).filter(Boolean);
+    if (system.length === 0) return message;
+    return `[Instructions]\n${system.join('\n\n')}\n\n[Request]\n${message}`;
+}
+
+async function queryProvider(provider, messageOrMessages, opts = {}) {
+    const {
+        filePath = null, gemini = null, chatgpt = null, onChunk = null, conversationId = null,
+        byokKey = null, tools = null, byokModelId = null, thinkingLevel = null, requestId = null, signal = null,
+    } = opts;
+    if (signal && signal.aborted) throw new Error('Request cancelled by user');
     const effectiveKey = byokKey || (byok.keys.isEnabled() ? byok.keys.getKey(provider) : null);
     if (effectiveKey) {
         initProviderStats(provider);
         const start = Date.now();
         try {
-            let history;
-
-            if (Array.isArray(messageOrMessages)) {
-                history = messageOrMessages.map(m => ({ ...m }));
-            } else {
-                history = [{ role: 'user', content: messageOrMessages }];
-            }
+            const history = Array.isArray(messageOrMessages)
+                ? messageOrMessages.map(m => ({ ...m }))
+                : [{ role: 'user', content: messageOrMessages }];
 
             const result = await byok.callProvider(provider, effectiveKey, history, {
-                filePath, engine: gemini, onChunk, tools, modelId: byokModelId || null,
+                filePath, engine: gemini, onChunk, tools, modelId: byokModelId || null, signal,
             });
 
             const elapsed = Date.now() - start;
@@ -486,11 +487,11 @@ async function queryProvider(provider, messageOrMessages, filePath = null, gemin
             }
 
             recordCall(provider, elapsed);
-            return { 
-                text: result.text, 
+            return {
+                text: result.text,
                 toolCalls: result.toolCalls || null,
-                model: result.model || provider, 
-                responseTimeMs: elapsed 
+                model: result.model || provider,
+                responseTimeMs: elapsed
             };
         } catch (e) {
             recordCall(provider, 0, true);
@@ -498,13 +499,20 @@ async function queryProvider(provider, messageOrMessages, filePath = null, gemin
         }
     }
 
+    if (typeof handleMCPRequest !== 'function') throw new Error('Proxima is still starting. Try again in a moment.');
     initProviderStats(provider); const start = Date.now();
     try {
-        const sendResult = await handleMCPRequest({ action: 'sendMessage', provider, data: { message: messageOrMessages, filePath, gemini, chatgpt, onChunk, conversationId, thinking_level } });
+        const text = Array.isArray(messageOrMessages)
+            ? buildSessionPrompt({ messages: messageOrMessages }, extractMessage({ messages: messageOrMessages }) || '')
+            : messageOrMessages;
+        const sendResult = await handleMCPRequest({
+            action: 'sendMessage',
+            provider,
+            data: { message: text, filePath, gemini, chatgpt, onChunk, conversationId, thinking_level: thinkingLevel, requestId },
+        });
         if (!sendResult.success) throw new Error(sendResult.error || `Failed to send to ${provider}`);
 
-        let responseText = (sendResult.response && sendResult.response.length > 0) ? sendResult.response : '';
-
+        const responseText = (sendResult.response && sendResult.response.length > 0) ? sendResult.response : '';
         if (!responseText) {
             const elapsed = Date.now() - start;
             throw new Error(`${provider} returned empty response after all retry attempts (${(elapsed/1000).toFixed(1)}s)`);
@@ -515,33 +523,58 @@ async function queryProvider(provider, messageOrMessages, filePath = null, gemin
     } catch (e) { recordCall(provider, 0, true); throw e; }
 }
 
-async function queryMultiple(providers, message, byokKey = null, filePath = null) {
-    const results = {}, timings = {};
-    await Promise.all(providers.map(async p => {
-        try { const r = await queryProvider(p, message, filePath, null, null, null, byokKey); results[p] = r.text; timings[p] = r.responseTimeMs; }
-        catch (e) { results[p] = null; timings[p] = { error: e.message }; }
+/** Results are keyed by label, so "gemini:pro" and "gemini:flash" stay separate. */
+async function queryMultiple(items, message, opts = {}) {
+    const results = {}, timings = {}, labels = [];
+    const entries = items.map((it) => (typeof it === 'string' ? { label: it, provider: it } : it));
+    await Promise.all(entries.map(async (it) => {
+        labels.push(it.label);
+        try {
+            const r = await queryProvider(it.provider, message, {
+                filePath: opts.filePath || null,
+                gemini: it.gemini || null,
+                chatgpt: it.chatgpt || null,
+                byokKey: opts.byokKey || null,
+                byokModelId: it.byokModelId || null,
+                thinkingLevel: opts.thinkingLevel || null,
+                requestId: opts.requestIdFor ? opts.requestIdFor(it.provider) : null,
+                signal: opts.signal || null,
+            });
+            results[it.label] = r.text;
+            timings[it.label] = r.responseTimeMs;
+        } catch (e) {
+            results[it.label] = null;
+            timings[it.label] = { error: e.message };
+        }
     }));
-    return { results, timings, models: providers };
+    return { results, timings, models: entries.map((e) => e.label) };
 }
 
-function estimateTokens(t) { return t ? Math.ceil(t.length / 4) : 0; }
+function estimateTokens(t) { return t ? Math.ceil(String(t).length / 4) : 0; }
 
-function formatChatResponse(result, model) {
+function formatChatResponse(result, model, promptText = '') {
     const ct = estimateTokens(result.text);
+    const pt = estimateTokens(promptText);
     return {
         id: `chatcmpl-${Date.now()}`, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: result.model || model,
         choices: [{ index: 0, message: { role: 'assistant', content: result.text }, finish_reason: 'stop' }],
-        usage: { prompt_tokens: 0, completion_tokens: ct, total_tokens: ct },
+        usage: { prompt_tokens: pt, completion_tokens: ct, total_tokens: pt + ct },
         proxima: { provider: result.model, responseTimeMs: result.responseTimeMs }
     };
 }
 
 function sendStreamResponse(res, text, model) {
+    text = text == null ? '' : String(text);
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', ...(res._proximaCors || {}) });
     const id = `chatcmpl-${Date.now()}`, created = Math.floor(Date.now() / 1000);
-    for (let i = 0; i < text.length; i += 20) {
+    for (let i = 0; i < text.length;) {
         if (res.destroyed || res.writableEnded) return;
-        res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { content: text.slice(i, i + 20) }, finish_reason: null }] })}\n\n`);
+        // Do not split a UTF-16 surrogate pair across chunks.
+        let end = Math.min(i + 20, text.length);
+        const last = text.charCodeAt(end - 1);
+        if (end < text.length && last >= 0xD800 && last <= 0xDBFF) end += 1;
+        res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { content: text.slice(i, end) }, finish_reason: null }] })}\n\n`);
+        i = end;
     }
     if (res.destroyed || res.writableEnded) return;
     res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
@@ -559,8 +592,8 @@ function sendStreamToolCallResponse(res, toolCalls, model) {
 
 function formatAllResponse(allResults) {
     const choices = []; let i = 0;
-    for (const [provider, text] of Object.entries(allResults.results)) {
-        if (text) choices.push({ index: i++, message: { role: 'assistant', content: text }, finish_reason: 'stop', model: provider, responseTimeMs: allResults.timings[provider] });
+    for (const [label, text] of Object.entries(allResults.results)) {
+        if (text) choices.push({ index: i++, message: { role: 'assistant', content: text }, finish_reason: 'stop', model: label, responseTimeMs: allResults.timings[label] });
     }
     return { id: `proxima-${Date.now()}`, object: 'chat.completion', created: Math.floor(Date.now() / 1000), model: 'all', choices, proxima: { providers: allResults.models, timings: allResults.timings } };
 }
@@ -570,7 +603,7 @@ const getBoundPort = () => (httpServer && httpServer.address() && typeof httpSer
 
 const handleRoute = createRouteHandler({
     API_PREFIX, VERSION, MODEL_ALIASES,
-    sendJSON, sendError, getEnabled, resolveModel, resolveModels, pickBestProvider, extractMessage,
+    sendJSON, sendError, getEnabled, resolveModels, pickBestProvider, extractMessage,
     queryProvider, queryMultiple, formatChatResponse, formatAllResponse, sendStreamResponse, sendStreamToolCallResponse,
     getFormattedStats, handleMCPRequest: () => handleMCPRequest, loadApiKey,
     getDocsPage, getAPIKeyPage, getCLIDocsPage, getWSDocsPage,
@@ -578,167 +611,84 @@ const handleRoute = createRouteHandler({
     buildToolCallingPrompt, parseToolCallResponse, formatToolCallResponse,
     byok,
     getBoundPort,
+    fileReadingAllowed, FILE_READING_OFF,
 });
 
-let agentUiProcess = null;
+const PUBLIC_PATHS = new Set(['/', '/docs', '/cli', '/ws', '/websocket', '/openapi.json', '/v1/openapi.json', '/api-key', '/v1/byok/models', '/v1/models', '/v1/stats', '/v1/functions']);
 
-const pythonEnv = require('../python-env.cjs');
+async function _handleHttp(req, res) {
+    res._proximaCors = corsHeaders(req);
 
-function getPythonExecutable() {
-    const resolved = pythonEnv.resolveInterpreter();
-    if (resolved && pythonEnv.isInterpreterUsable(resolved, true)) return resolved;
-    const ready = pythonEnv.getReadyInterpreter();
-    if (ready && pythonEnv.isInterpreterUsable(ready, true)) return ready;
-    return null;
-}
-
-function getAgentWorkingDir() {
-    const agentDir = pythonEnv.getAgentSourceDir();
-    return agentDir && fs.existsSync(agentDir) ? agentDir : process.cwd();
-}
-
-function startAgentUiServer() {
-    if (agentUiProcess) {
-        console.log('[Agent Web UI] Server already running');
-        return agentUiProcess;
-    }
-    
-    const pyExe = getPythonExecutable();
-    if (!pyExe) {
-        console.warn('[Agent Web UI] No operational Python environment with proxima_agent found. Web UI will not be started.');
-        return null;
-    }
-    const agentDir = getAgentWorkingDir();
-    
-    console.log(`[Agent Web UI] Spawning Web UI server using Python: ${pyExe}`);
-    
-    const proc = spawn(pyExe, ['-m', 'proxima_agent.web'], {
-        cwd: agentDir,
-        env: (() => {
-            const env = { ...process.env };
-            delete env.PYTHONPATH;
-            delete env.PYTHONHOME;
-            env.PYTHONIOENCODING = 'utf-8';
-            env.PYTHONUNBUFFERED = '1';
-            return env;
-        })()
-    });
-    
-    agentUiProcess = proc;
-
-    proc.stdout.on('data', (data) => {
-        console.log(`[Agent Web UI stdout] ${data.toString().trim()}`);
-    });
-    
-    proc.stderr.on('data', (data) => {
-        console.error(`[Agent Web UI stderr] ${data.toString().trim()}`);
-    });
-    
-    proc.on('close', (code) => {
-        console.log(`[Agent Web UI] Process exited with code ${code}`);
-        if (agentUiProcess === proc) agentUiProcess = null;
-    });
-
-    proc.on('error', (err) => {
-        console.error('[Agent Web UI] Failed to spawn process:', err.message);
-        if (agentUiProcess === proc) agentUiProcess = null;
-    });
-
-    return proc;
-}
-
-function stopAgentUiServer() {
-    if (agentUiProcess) {
-        console.log('[Agent Web UI] Stopping Web UI server...');
-        const p = agentUiProcess;
-        agentUiProcess = null;
-        try {
-            p.kill('SIGTERM');
-        } catch {}
-    }
-}
-
-function waitForAgentReadiness(proc, timeoutMs = 5000, port = 8500) {
-    return new Promise((resolve, reject) => {
-        if (!proc) return reject(new Error('No agent process provided'));
-        let exited = false;
-        let exitCode = null;
-
-        const onExit = (code) => {
-            exited = true;
-            exitCode = code;
-        };
-        proc.once('exit', onExit);
-
-        const startTime = Date.now();
-        const interval = setInterval(() => {
-            if (exited) {
-                clearInterval(interval);
-                proc.removeListener('exit', onExit);
-                return reject(new Error(`Agent process exited early with code ${exitCode}`));
-            }
-            if (Date.now() - startTime > timeoutMs) {
-                clearInterval(interval);
-                proc.removeListener('exit', onExit);
-                return reject(new Error(`Agent startup timed out after ${timeoutMs}ms`));
-            }
-            const req = http.get(`http://127.0.0.1:${port}/`, (res) => {
-                clearInterval(interval);
-                proc.removeListener('exit', onExit);
-                res.resume();
-                resolve(true);
-            });
-            req.on('error', () => {});
-        }, 150);
-        if (interval.unref) interval.unref();
-    });
-}
-
-process.on('exit', () => {
-    stopAgentUiServer();
-});
-
-function startRestAPI() {
-    if (!handleMCPRequest) { console.error('[API] Not initialized'); return; }
-
-    try {
-        startAgentUiServer();
-    } catch (err) {
-        console.error('[Agent Web UI] Failed to start:', err.message);
+    if (!isAllowedHost(req)) {
+        return sendError(res, 403, 'Requests must be sent to localhost', 'forbidden');
     }
 
-    httpServer = http.createServer(async (req, res) => {
-        res._proximaCors = corsHeaders(req);
-
-        if (req.method === 'OPTIONS') {
-            if (!isAllowedOrigin(req)) {
-                return sendError(res, 403, 'Cross-origin requests are not allowed', 'forbidden');
-            }
-            res.writeHead(204, { ...res._proximaCors, 'Access-Control-Max-Age': '86400' });
-            return res.end();
-        }
-
+    if (req.method === 'OPTIONS') {
         if (!isAllowedOrigin(req)) {
             return sendError(res, 403, 'Cross-origin requests are not allowed', 'forbidden');
         }
+        res.writeHead(204, { ...res._proximaCors, 'Access-Control-Max-Age': '86400' });
+        return res.end();
+    }
 
-        const url = new URL(req.url, `http://localhost:${REST_PORT}`);
-        const publicPaths = ['/', '/docs', '/cli', '/ws', '/websocket', '/openapi.json', '/v1/openapi.json', '/api-key', '/v1/byok/models', '/v1/models', '/v1/stats', '/v1/functions'];
-        if (!publicPaths.includes(url.pathname) && !validateApiKey(req)) {
-            return sendError(res, 401, 'Invalid or missing API key', 'authentication_error');
+    if (!isAllowedOrigin(req)) {
+        return sendError(res, 403, 'Cross-origin requests are not allowed', 'forbidden');
+    }
+
+    let url;
+    try {
+        url = new URL(req.url, `http://localhost:${REST_PORT}`);
+    } catch {
+        return sendError(res, 400, 'Malformed request URL', 'invalid_request_error');
+    }
+
+    if (!PUBLIC_PATHS.has(url.pathname) && !validateApiKey(req)) {
+        return sendError(res, 401, 'Invalid or missing API key', 'authentication_error');
+    }
+    const body = req.method === 'POST' ? await parseBody(req) : {};
+    const providerKey = (req.headers['x-provider-key'] || '').trim();
+    if (providerKey) body._byokKey = providerKey;
+    await handleRoute(req.method, url.pathname, body, res, req);
+}
+
+// "localhost" often resolves to ::1 first, and some clients do not fall back to 127.0.0.1.
+function _listenOnIPv6Loopback(port) {
+    const forward = net.createServer((socket) => {
+        if (httpServer) httpServer.emit('connection', socket);
+        else socket.destroy();
+    });
+    forward.on('error', (err) => {
+        if (!['EADDRINUSE', 'EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EINVAL'].includes(err.code)) {
+            console.error('[API] IPv6 loopback listener failed:', err.message);
         }
-        try {
-            const body = req.method === 'POST' ? await parseBody(req) : {};
-            const providerKey = (req.headers['x-provider-key'] || '').trim();
-            if (providerKey) body._byokKey = providerKey;
-            await handleRoute(req.method, url.pathname, body, res, req);
-        } catch (err) { console.error('[API] Error:', err.message); if (!res.headersSent) sendError(res, err.statusCode || 500, err.message); }
+        try { forward.close(); } catch { }
+        if (ipv6Listener === forward) ipv6Listener = null;
+    });
+    forward.listen({ port, host: '::1', ipv6Only: true });
+    ipv6Listener = forward;
+}
+
+function startRestAPI() {
+    if (!handleMCPRequest) { console.error('[API] Not initialized'); return; }
+    if (httpServer) return httpServer;
+
+    httpServer = http.createServer((req, res) => {
+        _handleHttp(req, res).catch((err) => {
+            console.error('[API] Error:', err && err.message);
+            if (!res.headersSent) {
+                try { sendError(res, (err && err.statusCode) || 500, (err && err.message) || 'Internal error'); } catch { }
+            } else {
+                try { res.end(); } catch { }
+            }
+        });
     });
 
+    const server = httpServer;
     const onListening = () => {
         stats.startTime = new Date();
-        const boundPort = (httpServer.address() && httpServer.address().port) || REST_PORT;
+        const boundPort = (server.address() && server.address().port) || REST_PORT;
         console.log(`[API] Proxima API v${VERSION} at http://localhost:${boundPort}`);
+        _listenOnIPv6Loopback(boundPort);
         try {
             const portFile = getRestPortFilePath();
             const portDir = _path.dirname(portFile);
@@ -747,41 +697,46 @@ function startRestAPI() {
         } catch (e) {
             console.error('[API] Could not write rest-port.json:', e.message);
         }
-        try { initWebSocket(httpServer, handleMCPRequest, getEnabled, { isAllowedOrigin, isWsAuthorized }); console.log(`[API] WebSocket at ws://localhost:${boundPort}/ws`); }
+        try {
+            initWebSocket(server, handleMCPRequest, getEnabled,
+                { isAllowedOrigin, isWsAuthorized, isAllowedHost },
+                { queryProvider, resolveModels, extractMessage, fileReadingAllowed, FILE_READING_OFF });
+            console.log(`[API] WebSocket at ws://localhost:${boundPort}/ws`);
+        }
         catch (err) { console.error('[API] WebSocket init failed:', err.message); }
     };
 
     const MAX_PORT_ATTEMPTS = 20;
     let _portAttempt = 0;
 
-    httpServer.once('listening', onListening);
-    httpServer.listen(REST_PORT, '127.0.0.1');
+    server.once('listening', onListening);
+    server.listen(REST_PORT, '127.0.0.1');
 
-    httpServer.on('error', (err) => {
+    server.on('error', (err) => {
         if (err.code === 'EADDRINUSE') {
             if (_portAttempt < MAX_PORT_ATTEMPTS) {
                 const busyPort = REST_PORT + _portAttempt;
                 _portAttempt++;
                 const nextPort = REST_PORT + _portAttempt;
                 console.error(`[API] Port ${busyPort} in use, trying ${nextPort}`);
-                httpServer.listen(nextPort, '127.0.0.1');
+                server.listen(nextPort, '127.0.0.1');
             } else {
                 console.error(`[API] Could not bind any port in range ${REST_PORT}-${REST_PORT + MAX_PORT_ATTEMPTS}. Giving up.`);
+                if (httpServer === server) httpServer = null;
             }
         } else {
             console.error('[API] Error:', err.message);
         }
     });
-    return httpServer;
+    return server;
 }
 
 function stopRestAPI() {
-    try {
-        stopAgentUiServer();
-    } catch (err) {
-        console.error('[Agent Web UI] Failed to stop:', err.message);
-    }
     try { closeWebSocket(); } catch (err) { console.error('[API] WS close failed:', err.message); }
+    if (ipv6Listener) {
+        try { ipv6Listener.close(); } catch { }
+        ipv6Listener = null;
+    }
     try {
         const portFile = getRestPortFilePath();
         if (_fs.existsSync(portFile)) {
@@ -796,8 +751,10 @@ function stopRestAPI() {
         }
     } catch (e) {}
     if (httpServer) {
-        httpServer.close(() => console.log('[API] Stopped'));
+        const server = httpServer;
         httpServer = null;
+        server.close(() => console.log('[API] Stopped'));
+        if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
     }
 }
 function isRestAPIRunning() { return httpServer !== null && httpServer.listening; }
@@ -811,17 +768,19 @@ module.exports = {
     revokeApiKey,
     loadApiKey,
     byok,
-    getPythonExecutable,
-    startAgentUiServer,
-    stopAgentUiServer,
-    waitForAgentReadiness,
     getRestPortFilePath,
     getUserDataPath,
     isAllowedOrigin,
+    isAllowedHost,
+    isWsAuthorized,
+    validateApiKey,
     getApprovedOrigins,
     getBoundPort,
     resolveModel,
     resolveModels,
     pickBestProvider,
     extractMessage,
+    buildSessionPrompt,
+    queryMultiple,
+    sendStreamResponse,
 };

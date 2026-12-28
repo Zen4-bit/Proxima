@@ -48,14 +48,15 @@ test('htmlToMarkdown returns empty string for empty input', () => {
 
 
 
-const privateCases = ['127.0.0.1', '10.1.2.3', '172.16.5.5', '192.168.0.1', '169.254.1.1', '::1', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '0.0.0.0', 'not-an-ip'];
+const privateCases = ['127.0.0.1', '10.1.2.3', '172.16.5.5', '192.168.0.1', '169.254.1.1', '::1', 'fd00::1', 'fe80::1', '::ffff:127.0.0.1', '0.0.0.0', 'not-an-ip',
+    '224.0.0.1', '198.18.0.1', '64:ff9b::7f00:1', '2002:7f00:1::', 'fec0::1', 'ff02::1', '::127.0.0.1'];
 for (const ip of privateCases) {
     test(`isPrivateIp flags ${ip} as private/unsafe`, () => {
         assert.equal(scraper.isPrivateIp(ip), true);
     });
 }
 
-const publicCases = ['8.8.8.8', '1.1.1.1', '93.184.216.34', '2606:4700:4700::1111'];
+const publicCases = ['8.8.8.8', '1.1.1.1', '93.184.216.34', '2606:4700:4700::1111', '64:ff9b::808:808', '::ffff:8.8.8.8'];
 for (const ip of publicCases) {
     test(`isPrivateIp allows public address ${ip}`, () => {
         assert.equal(scraper.isPrivateIp(ip), false);

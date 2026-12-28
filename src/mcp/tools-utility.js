@@ -3,6 +3,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { redactSecrets } from '../utils/secrets.js';
 
 export function register(server, deps) {
     const {
@@ -12,12 +13,13 @@ export function register(server, deps) {
         packCodebase, grepContent, generateTreeString,
         smartSlice, buildSymbolMap, sliceBySymbols,
     } = deps;
+    const fileReadingBlocked = deps.fileReadingBlocked || (() => null);
 
 
 
     server.registerTool('clear_cache', {
         title: 'Clear Response Cache',
-        description: 'Clear the in-memory provider response cache so the next identical question is re-asked fresh instead of returning a cached answer.',
+        description: 'Clear the in-memory provider response cache. Chat tools no longer reuse cached answers, so this is rarely needed.',
         inputSchema: {},
         annotations: Object.freeze({ readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false }),
     }, async () => {
@@ -39,6 +41,8 @@ export function register(server, deps) {
         },
         annotations: Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }),
     }, async ({ filePath, question, provider: pn, grep, symbols: symbolsParam }) => {
+        const blocked = fileReadingBlocked(filePath);
+        if (blocked) return blocked;
         try {
             const p = resolveProvider(pn || 'claude', 'coding');
             if (!p) return toolResponse(`Provider '${pn || 'claude'}' is not available. Enable it in Agent Hub.`);
@@ -74,13 +78,14 @@ export function register(server, deps) {
                     `🤖 **Provider**: ${p.name} | **Mode**: codebase-pack`,
                 ];
                 if (packResult.secretWarnings.length > 0) {
-                    header.push(`⚠️ **Security**: ${packResult.secretWarnings.map(w => `${w.file} (${w.types.join(', ')})`).join('; ')}`);
+                    header.push(`🔒 **Secrets hidden before sending**: ${packResult.secretWarnings.map(w => `${w.file} (${w.types.join(', ')})`).join('; ')}`);
                 }
                 if (grep && grepResults) header.push(`🔍 **Grep**: "${grep}" — ${grepResults.totalMatches} matches found`);
                 return toolResponse(header.join('\n') + '\n\n---\n\n' + response);
             }
 
-            const rawContent = fs.readFileSync(filePath, 'utf8');
+            const safe = redactSecrets(fs.readFileSync(filePath, 'utf8'));
+            const rawContent = safe.text;
             if (!rawContent) return toolResponse('Could not read file or file is empty');
             const lineCount = rawContent.split('\n').length;
 
@@ -116,7 +121,8 @@ export function register(server, deps) {
                 : `File: ${path.basename(filePath)} (${lineCount} lines)\n\n${codeContext}${grepInfo}\n\nPlease analyze this file and explain its contents, purpose, and any notable aspects.`;
 
             const response = await smartChat(message, p);
-            const header = `📄 **${path.basename(filePath)}** (${lineCount} lines) | 🤖 ${p.name}${sliceInfo}`;
+            const secretInfo = safe.count > 0 ? `\n🔒 **Secrets hidden before sending**: ${safe.found.join(', ')}` : '';
+            const header = `📄 **${path.basename(filePath)}** (${lineCount} lines) | 🤖 ${p.name}${sliceInfo}${secretInfo}`;
             return toolResponse(header + '\n\n---\n\n' + response);
         } catch (err) { return toolError(err); }
     });
@@ -131,6 +137,8 @@ export function register(server, deps) {
         },
         annotations: Object.freeze({ readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true }),
     }, async ({ filePath, focus, provider: pn }) => {
+        const blocked = fileReadingBlocked(filePath);
+        if (blocked) return blocked;
         try {
             const p = resolveProvider(pn || 'claude', 'coding');
             if (!p) return toolResponse(`Provider '${pn || 'claude'}' is not available.`);

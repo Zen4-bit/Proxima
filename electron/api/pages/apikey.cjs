@@ -3,7 +3,7 @@
 // Renders the HTML docs page explaining API-key generation and how to connect
 // OpenAI-compatible clients to the local gateway. Reflects current key status.
 const REST_PORT = parseInt(process.env.PROXIMA_REST_PORT) || 3210;
-const VERSION = '5.5.0';
+const { VERSION } = require('./widget.cjs');
 
 function getAPIKeyPage(loadApiKey) {
     const keyData = loadApiKey();

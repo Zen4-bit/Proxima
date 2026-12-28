@@ -58,7 +58,7 @@ Two runtime modes you must keep working:
 
 ## Local setup
 
-**Requirements:** Node.js 18+ and Python 3.10+.
+**Requirements:** Node.js 18+ and Python 3.11+.
 
 ```bash
 git clone https://github.com/Zen4-bit/Proxima.git
@@ -100,7 +100,8 @@ python -m unittest tests.test_config
 > PowerShell that can show a `RemoteException` and a non-zero exit even on
 > success — trust the final `OK` / `FAILED` line.
 
-CI runs exactly these commands on every PR (Node 18 & 20, Python 3.10–3.12).
+Run both suites before you open a PR. GitHub itself only installs and checks syntax,
+on pushes to `main`.
 
 ## Mock strategy (important)
 
@@ -141,7 +142,7 @@ into a function and test that (this is how most of the suite is built).
 - No new runtime dependency without a clear reason — prefer stdlib.
 
 **Python (`proxima-agent/`)**
-- Target Python 3.10+. Tests use **`unittest`** — do **not** add pytest.
+- Target Python 3.11+. Tests use **`unittest`** — do **not** add pytest.
 - 4-space indentation, type hints and docstrings on public functions.
 - Lint with `ruff` if available; keep functions small and pure where possible.
 - Best-effort I/O (disk/network/OS) must never crash the agent — swallow and
@@ -165,7 +166,7 @@ into a function and test that (this is how most of the suite is built).
 5. Open a **Pull Request against `main`**. Fill in the
    [PR template](.github/PULL_REQUEST_TEMPLATE.md): what changed, why, and test
    status.
-6. CI must pass. Address review feedback by pushing new commits to the branch.
+6. Address review feedback by pushing new commits to the branch.
 7. Keep PRs small and single-purpose — large mixed PRs are hard to review.
 
 Do not push directly to `main`. All changes go through a PR.

@@ -1,6 +1,10 @@
 // Proxima — Central Application Defaults.
 // Contains configurable limits, timeouts, routing thresholds, and provider details.
 
+import { createRequire } from 'module';
+
+const PACKAGE_VERSION = (() => { try { return createRequire(import.meta.url)('../../package.json').version; } catch { return '0.0.0'; } })();
+
 export const DEFAULTS = {
 
     IPC_PORT: 19222,
@@ -49,7 +53,7 @@ export const DEFAULTS = {
 
 
     MCP_SERVER_NAME: 'agent-hub',
-    MCP_SERVER_VERSION: '5.5.0',
+    MCP_SERVER_VERSION: PACKAGE_VERSION,
     API_PORT: 3210,
 };
 

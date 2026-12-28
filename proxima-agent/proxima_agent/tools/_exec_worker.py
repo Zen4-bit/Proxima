@@ -45,18 +45,12 @@ def bootstrap_runtime(ns=None):
         install_web_scrape_patch()
     except Exception:
         pass
-    list_tools = describe_tool = None
+    if ns is None:
+        return
     try:
-        from proxima_agent.prompt.dynamic_session_prompt import (
-            list_tools as _lt, describe_tool as _dt,
-        )
-        list_tools, describe_tool = _lt, _dt
+        exec("from proxima_agent.tools.code_env import *", ns)
     except Exception:
         pass
-    if ns is not None and list_tools is not None:
-        ns["list_tools"] = list_tools
-        ns["describe_tool"] = describe_tool
-    return list_tools, describe_tool
 
 
 def main():
@@ -69,7 +63,14 @@ def main():
         sys.stdout = os.fdopen(os.dup(1), "w", encoding="utf-8")
     except Exception:
         proto_out = sys.__stdout__
-    proto_in = sys.stdin
+    # Move the command channel off fd 0 so child processes cannot read commands from it.
+    try:
+        proto_in = os.fdopen(os.dup(0), "r", encoding="utf-8")
+        _null = os.open(os.devnull, os.O_RDONLY)
+        os.dup2(_null, 0)
+        os.close(_null)
+    except OSError:
+        proto_in = sys.stdin
 
     sys.stdin = io.StringIO("")
 
@@ -95,8 +96,17 @@ def main():
             cmd = json.loads(line.strip())
             cmd_id = cmd.get("id", 0)
             code = cmd.get("code", "")
+            run_cwd = cmd.get("cwd")
+            if run_cwd and os.path.isdir(run_cwd):
+                try:
+                    os.chdir(run_cwd)
+                except OSError:
+                    pass
 
-            _exec_timeout_sec = 60
+            try:
+                _exec_timeout_sec = max(1.0, float(cmd.get("timeout", 120)))
+            except (TypeError, ValueError):
+                _exec_timeout_sec = 120.0
             _timed_out = False
 
             def _timeout_handler():
@@ -125,7 +135,7 @@ def main():
                 if _timed_out:
                     success = False
                     exc_type = "TimeoutError"
-                    err_buf.write(f"\n[WORKER] Code block exceeded {_exec_timeout_sec}s timeout and was interrupted.\n")
+                    err_buf.write(f"\n[WORKER] Code ran longer than {_exec_timeout_sec:.0f}s and was interrupted.\n")
                 else:
                     success = False
                     exc_type = "KeyboardInterrupt"

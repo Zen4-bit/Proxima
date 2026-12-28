@@ -2,6 +2,15 @@
 // Manages the self-iterating generate, review, and improve quality loops.
 import { createTerminations } from '../core/terminations.js';
 
+// Negated forms ("NOT APPROVED", "cannot be approved") do not count as approval.
+export function isApprovedReview(review) {
+    const text = String(review || '');
+    if (/\bunapproved\b/i.test(text)) return false;
+    if (/\b(not|never|cannot|can't|won't|isn't|wasn't)\b[^.\n]{0,24}\bapproved\b/i.test(text)) return false;
+    return /\bAPPROVED\b/.test(text) || /(^|\n)[\s*_#>`"'-]*approved[\s*_`"'.!]*(\n|$)/i.test(text);
+}
+
+
 const DEFAULT_MAX_TURNS = 3;
 const MAX_TURNS_CEILING = 20;
 const CONVERGENCE_THRESHOLD = 0.85;
@@ -70,7 +79,7 @@ class RunLoop {
             const review = await chatFn(reviewProvider, reviewPrompt);
 
             const score = this._extractScore(review);
-            const isApproved = /\bAPPROVED\b/i.test(review);
+            const isApproved = isApprovedReview(review);
 
             const similarity = currentOutput ? this._similarity(currentOutput, generated) : 0;
             converged = isApproved || score >= 9 || (turn > 1 && similarity > CONVERGENCE_THRESHOLD);
@@ -135,7 +144,7 @@ class RunLoop {
         if (match) {
             return parseInt(match[1], 10);
         }
-        if (/\bAPPROVED\b/i.test(review)) return 9;
+        if (isApprovedReview(review)) return 9;
         return 5;
     }
 

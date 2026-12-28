@@ -5,6 +5,7 @@
 
 const { postJson } = require('./_http.cjs');
 const { API_ENDPOINTS, MAX_TOKENS, resolveModel } = require('../models.cjs');
+const { contentToText, toGeminiParts } = require('./_content.cjs');
 
 async function call(apiKey, messageOrMessages, options = {}) {
     const { engine, filePath, tools, modelId } = options;
@@ -17,14 +18,13 @@ async function call(apiKey, messageOrMessages, options = {}) {
         const sysMsgs = messageOrMessages.filter(m => m.role === 'system');
         if (sysMsgs.length > 0) {
             systemInstruction = {
-                parts: [{ text: sysMsgs.map(m => m.content).join('\n\n') }]
+                parts: [{ text: sysMsgs.map(m => contentToText(m.content)).join('\n\n') }]
             };
         }
 
         contents = _convertMessagesToGemini(messageOrMessages, filePath);
     } else {
-        const parts = _buildParts(messageOrMessages, filePath);
-        contents = [{ role: 'user', parts }];
+        contents = [{ role: 'user', parts: toGeminiParts(messageOrMessages, filePath) }];
     }
 
     const payload = {
@@ -46,7 +46,7 @@ async function call(apiKey, messageOrMessages, options = {}) {
     const body = JSON.stringify(payload);
 
     const start = Date.now();
-    const response = await _request(apiKey, model, body);
+    const response = await _request(apiKey, model, body, options.signal);
     const elapsed = Date.now() - start;
 
     const text = _extractText(response);
@@ -69,6 +69,8 @@ async function call(apiKey, messageOrMessages, options = {}) {
 
 function _convertMessagesToGemini(openAiMessages, filePath) {
     const contents = [];
+    // Gemini matches a function result to its call by name, not by id.
+    const callNames = new Map();
 
     openAiMessages.forEach((m, idx) => {
         if (m.role === 'system') return;
@@ -86,6 +88,7 @@ function _convertMessagesToGemini(openAiMessages, filePath) {
                 } catch {
                     args = { raw_args: tc.function.arguments };
                 }
+                if (tc.id) callNames.set(tc.id, tc.function.name);
                 parts.push({
                     functionCall: {
                         name: tc.function.name,
@@ -96,20 +99,25 @@ function _convertMessagesToGemini(openAiMessages, filePath) {
         } else if (m.role === 'tool') {
             parts.push({
                 functionResponse: {
-                    name: m.name || 'execute',
-                    response: { output: m.content }
+                    name: m.name || callNames.get(m.tool_call_id) || 'tool',
+                    response: { output: contentToText(m.content) }
                 }
             });
         } else {
-            if (filePath && idx === openAiMessages.length - 1 && role === 'user') {
-                parts.push(..._buildParts(m.content, filePath));
-            } else {
-                parts.push({ text: m.content || '' });
-            }
+            const attach = filePath && idx === openAiMessages.length - 1 && role === 'user' ? filePath : null;
+            parts.push(...toGeminiParts(m.content, attach));
         }
 
         if (parts.length > 0) {
-            contents.push({ role, parts });
+            // Gemini expects the results of one turn's calls together, in one turn.
+            const prev = contents[contents.length - 1];
+            if (m.role === 'tool' && prev && prev._toolResults) {
+                prev.parts.push(...parts);
+            } else {
+                const turn = { role, parts };
+                if (m.role === 'tool') Object.defineProperty(turn, '_toolResults', { value: true, enumerable: false });
+                contents.push(turn);
+            }
         }
     });
 
@@ -161,39 +169,7 @@ function _extractText(response) {
         .join('');
 }
 
-function _buildParts(message, filePath) {
-    const parts = [];
-
-    if (filePath) {
-        try {
-            const fs = require('fs');
-            const path = require('path');
-            const ext = path.extname(filePath).toLowerCase();
-            const mimeTypes = {
-                '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-                '.gif': 'image/gif', '.webp': 'image/webp', '.pdf': 'application/pdf',
-            };
-            const mime = mimeTypes[ext];
-
-            if (mime && fs.existsSync(filePath)) {
-                const data = fs.readFileSync(filePath);
-                parts.push({
-                    inlineData: {
-                        mimeType: mime,
-                        data: data.toString('base64'),
-                    },
-                });
-            }
-        } catch (e) {
-            console.error('[BYOK/Google] Failed to read file for multimodal:', e.message);
-        }
-    }
-
-    parts.push({ text: message });
-    return parts;
-}
-
-function _request(apiKey, model, body) {
+function _request(apiKey, model, body, signal) {
     const endpoint =
         `${API_ENDPOINTS.google}/${encodeURIComponent(model)}:generateContent`;
     return postJson(
@@ -204,7 +180,8 @@ function _request(apiKey, model, body) {
         },
         body,
         'Google AI API',
+        { signal },
     );
 }
 
-module.exports = { call };
+module.exports = { call, _convertMessagesToGemini };

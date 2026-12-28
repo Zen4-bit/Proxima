@@ -3,8 +3,12 @@
 **Free, local AI gateway** — Chat with ChatGPT, Claude, Gemini, Perplexity through a single API. No API keys needed.
 
 ```bash
-pip install proxima-sdk
+pip install "git+https://github.com/Zen4-bit/Proxima.git#subdirectory=sdk/python"
+# or, from a clone of this repo:
+pip install ./sdk/python
 ```
+
+> The package installs as `proxima-gateway` and is imported as `proxima`. The `proxima-sdk` package on PyPI belongs to a different project, so install from this repository as shown above.
 
 ## Quick Start
 
@@ -16,7 +20,8 @@ ai = Proxima()
 
 # 💬 Chat with default model
 response = ai.chat("What is machine learning?")
-print(response)
+print(response)        # the answer text
+print(response.model)  # details: .text, .model, .provider, .response_time_ms, .to_dict()
 
 # 🎯 Choose a specific provider or discovered model
 response = ai.chat("Explain quantum computing", model="claude")
@@ -101,12 +106,17 @@ app.get("/user", (req, res) => {
 ## API Key Authentication
 
 ```python
-# If Proxima has API key enabled:
+# If Proxima has an API key set. When omitted, PROXIMA_API_KEY or the key
+# saved by the app on this computer is used.
 ai = Proxima(api_key="sk-your-key-proxima")
 
-# Custom server URL:
-ai = Proxima(base_url="http://192.168.1.100:3210/v1")
+# Custom port (Proxima only accepts requests from this computer):
+ai = Proxima(base_url="http://localhost:3211/v1")
 ```
+
+Answers always arrive complete (`stream` is accepted but ignored). The default
+timeout is 360 seconds, and a request that times out is not sent again because
+Proxima may still be answering it.
 
 ## Async Client
 
@@ -125,7 +135,7 @@ asyncio.run(main())
 
 ```bash
 # Install async support
-pip install proxima-sdk[async]
+pip install aiohttp
 ```
 
 ## Available Models
@@ -158,6 +168,10 @@ Call `ai.models()` at runtime to inspect the exact live models and capability ta
 | `crew()` | Multi-agent pipeline |
 | `battle()` | Compare multiple AIs |
 | `security_audit()` | Code security scan |
+| `get_functions()` / `get_stats()` / `status()` | Gateway function list, per-provider stats, server status |
+| `new_conversation(provider)` | Start a fresh chat with one provider |
+
+Errors: a wrong or missing API key raises `ProximaAuthError`, other gateway errors raise `ProximaAPIError` (with `.status`), and a closed app raises `ConnectionError`.
 
 ## Requirements
 

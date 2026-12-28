@@ -28,7 +28,7 @@ class LinuxDesktop:
     def _run(self, cmd: list, timeout: float = 10) -> str:
         try:
             result = subprocess.run(
-                cmd, capture_output=True, text=True, timeout=timeout
+                cmd, capture_output=True, text=True, errors="replace", timeout=timeout
             )
             return result.stdout.strip()
         except subprocess.TimeoutExpired:
@@ -380,11 +380,19 @@ class LinuxDesktop:
 
         raise RuntimeError("Menu navigation requires xdotool")
 
-    def type_keys(self, keystrokes: str) -> str:
+    def type_keys(self, keystrokes: str, literal: bool = False) -> str:
+        """Shortcuts like 'ctrl+s' or 'tab tab enter' are pressed; other text is typed."""
         self._ensure_connected()
 
         if not self._has_xdotool:
             raise RuntimeError("keys() requires xdotool")
+        from ._keys import parse_keys, to_xdotool
+        presses = None if literal else parse_keys(keystrokes)
+        if presses:
+            for press in presses:
+                self._run(["xdotool", "key", "--window", self._window_id, to_xdotool(press)])
+            time.sleep(0.1)
+            return f"Sent keys: {keystrokes}"
 
         # Map common key names
         key_map = {
@@ -401,7 +409,7 @@ class LinuxDesktop:
             "^z": "ctrl+z",
         }
 
-        key = key_map.get(keystrokes)
+        key = None if literal else key_map.get(keystrokes)
         if key:
             self._run(["xdotool", "key", "--window", self._window_id, key])
         else:

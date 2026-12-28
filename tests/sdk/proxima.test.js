@@ -16,7 +16,7 @@ const source = fs.readFileSync(SDK_PATH, 'utf8');
 let currentFetch = async () => { throw new Error('fetch not set for this test'); };
 const calls = [];
 
-function loadSdk() {
+function loadSdk(env = {}) {
     const module = { exports: {} };
     const sandbox = {
         module,
@@ -25,7 +25,8 @@ function loadSdk() {
         setTimeout,
         clearTimeout,
         AbortController,
-        process: { env: {} },
+        TextDecoder,
+        process: { env },
         console,
     };
     vm.runInNewContext(source, sandbox, { filename: 'proxima.js' });
@@ -178,4 +179,77 @@ test('chat: retries a transient connection failure then succeeds', async () => {
     const res = await client.chat('hi');
     assert.equal(res.text, 'recovered');
     assert.equal(attempts, 2);
+});
+
+
+test('chat: a timeout is never sent a second time', async () => {
+    let attempts = 0;
+    currentFetch = async () => { attempts += 1; const e = new Error('aborted'); e.name = 'AbortError'; throw e; };
+    const client = new Proxima({ maxRetries: 3 });
+    await assert.rejects(() => client.chat('hi'), /timed out/);
+    assert.equal(attempts, 1, 'Proxima may still be answering, so the request must not be repeated');
+});
+
+test('chat: a dropped connection (not a refusal) is not retried', async () => {
+    let attempts = 0;
+    currentFetch = async () => {
+        attempts += 1;
+        const e = new TypeError('fetch failed');
+        e.cause = { code: 'ECONNRESET' };
+        throw e;
+    };
+    const client = new Proxima({ maxRetries: 3 });
+    await assert.rejects(() => client.chat('hi'), /fetch failed/);
+    assert.equal(attempts, 1);
+});
+
+test('constructor: PROXIMA_API_KEY is used when no apiKey is given', async () => {
+    const sdk = loadSdk({ PROXIMA_API_KEY: 'sk-from-env' });
+    currentFetch = async () => jsonResponse(200, { choices: [{ message: { content: 'x' } }] });
+    await new sdk.Proxima().chat('hi');
+    assert.equal(calls[0][1].headers['Authorization'], 'Bearer sk-from-env');
+    calls.length = 0;
+    await new sdk.Proxima({ apiKey: 'sk-explicit' }).chat('hi');
+    assert.equal(calls[0][1].headers['Authorization'], 'Bearer sk-explicit');
+});
+
+test('chat: stream:true reads the event stream and reports each piece', async () => {
+    const events = [
+        'data: {"id":"c1","model":"gemini","choices":[{"index":0,"delta":{"content":"Hel"},"finish_reason":null}]}\n\n',
+        'data: {"id":"c1","model":"gemini","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":null}]}\n\n',
+        'data: {"id":"c1","model":"gemini","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+    ];
+    const bytes = new TextEncoder().encode(events.join(''));
+    // Split the bytes at odd places, the way a network would.
+    const parts = [bytes.subarray(0, 37), bytes.subarray(37, 150), bytes.subarray(150)];
+    currentFetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: (h) => (h.toLowerCase() === 'content-type' ? 'text/event-stream' : null) },
+        body: { getReader() { let i = 0; return { read: async () => (i < parts.length ? { value: parts[i++], done: false } : { value: undefined, done: true }) }; } },
+    });
+    const pieces = [];
+    const res = await new Proxima().chat('hi', { model: 'gemini', stream: true, onChunk: (t) => pieces.push(t) });
+    assert.equal(res.text, 'Hello');
+    assert.deepEqual(pieces, ['Hel', 'lo']);
+    assert.equal(res.finishReason, 'stop');
+    const sentBody = JSON.parse(calls[0][1].body);
+    assert.equal(sentBody.stream, true);
+    assert.equal('onChunk' in sentBody, false, 'the callback is not sent to the server');
+});
+
+test('chat: an error inside the event stream is thrown', async () => {
+    const bytes = new TextEncoder().encode('data: {"error":{"message":"provider failed"}}\n\ndata: [DONE]\n\n');
+    currentFetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => 'text/event-stream' },
+        body: { getReader() { let done = false; return { read: async () => (done ? { done: true } : (done = true, { value: bytes, done: false })) }; } },
+    });
+    await assert.rejects(() => new Proxima().chat('hi', { stream: true }), /provider failed/);
+});
+
+test('newConversation: a failed reset throws instead of returning the error body', async () => {
+    currentFetch = async () => jsonResponse(400, { error: { message: 'Unknown or disabled provider: x' } });
+    await assert.rejects(() => new Proxima().newConversation('x'), /Unknown or disabled provider/);
 });

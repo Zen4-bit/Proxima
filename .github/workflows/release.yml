@@ -1,0 +1,134 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Check version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Tag matches package.json
+        if: github.ref_type == 'tag'
+        run: node scripts/sync-version.mjs --check "$GITHUB_REF_NAME"
+
+  build:
+    name: Build for ${{ matrix.name }}
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            targets: --win --x64
+          - name: macOS
+            os: macos-latest
+            targets: --mac --x64 --arm64
+          - name: Linux
+            os: ubuntu-latest
+            targets: --linux --x64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: npm ci --no-audit --no-fund
+        env:
+          # electron-builder downloads Electron itself.
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+
+      - name: Build the agent package
+        run: node scripts/build-wheel.cjs
+
+      - name: Build the app
+        # electron-builder publishes on tags unless --publish never is set.
+        # hdiutil on macOS runners fails intermittently; retry the build.
+        shell: bash
+        run: |
+          for attempt in 1 2 3; do
+            rm -rf dist
+            if npx --no-install electron-builder ${{ matrix.targets }} --publish never; then
+              exit 0
+            fi
+            echo "::warning::Build try $attempt of 3 failed; trying again."
+            sleep 20
+          done
+          exit 1
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Proxima-${{ matrix.name }}
+          path: |
+            dist/*.exe
+            dist/*.dmg
+            dist/*.AppImage
+            dist/*.deb
+            dist/*.blockmap
+            dist/latest*.yml
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish release
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          # The "## [<version>]" section, up to the next heading or link definition.
+          tr -d '\r' < CHANGELOG.md | awk -v v="$version" '
+            index($0, "## [" v "]") == 1 { found = 1; next }
+            found && (/^## \[/ || /^\[[^]]+\]: /) { exit }
+            found { print }
+          ' > notes.md
+          ls -l dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+            exit 0
+          fi
+          args=(--title "Proxima $tag" --verify-tag)
+          if grep -q '[^[:space:]]' notes.md; then args+=(--notes-file notes.md); else args+=(--generate-notes); fi
+          case "$tag" in *-*) args+=(--prerelease) ;; esac
+          gh release create "$tag" dist/* "${args[@]}"

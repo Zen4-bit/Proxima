@@ -104,4 +104,4 @@ const { Proxima } = require('proxima-sdk');
 | **Sub-Engine Models** | `gemini:3.5-flash` → `gemini:flash` / `gemini:argon` | Update explicit references to discovered engine slugs. |
 | **Port Configuration** | Default 3210 with dynamic fallback | Update custom scripts if relying on non-standard ports without env vars. |
 | **MCP Clients** | 41 tools registered (added `list_available_models`) | Re-inspect tool list in Cursor, Claude Desktop, or Windsurf. |
-| **Agent Web Console** | FastAPI server on port 8500 | Accessible via `proxima-agent web` or Proxima app Agent tab. |
+| **Proxima Agent** | The agent web console (port 8500) is gone; the agent is an MCP server behind a personal link | Turn it on in Settings → Proxima Agent and add the link to your AI app (ChatGPT, Claude, Gemini or any MCP client). |

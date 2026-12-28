@@ -8,6 +8,12 @@ const fs = require('fs');
 const AGENT_DIR = path.join(__dirname, '..', 'proxima-agent');
 const WHEEL_DIR = path.join(__dirname, '..', 'build', 'wheels');
 
+// setuptools reuses build/lib, so stale files would end up in the wheel.
+for (const leftover of [path.join(AGENT_DIR, 'build'), path.join(AGENT_DIR, 'proxima_agent.egg-info')]) {
+    try { fs.rmSync(leftover, { recursive: true, force: true }); } catch (e) {
+        console.warn(`[build-wheel] Could not remove ${leftover}: ${e.message}`);
+    }
+}
 if (fs.existsSync(WHEEL_DIR)) {
     for (const f of fs.readdirSync(WHEEL_DIR)) {
         if (f.endsWith('.whl')) fs.unlinkSync(path.join(WHEEL_DIR, f));

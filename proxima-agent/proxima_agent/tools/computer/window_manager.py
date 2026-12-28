@@ -32,8 +32,6 @@ def _configure_user32(user32):
     user32.SetForegroundWindow.restype = ctypes.c_bool
     user32.ShowWindow.argtypes = [HWND, ctypes.c_int]
     user32.ShowWindow.restype = ctypes.c_bool
-    user32.GetCurrentThreadId.argtypes = []
-    user32.GetCurrentThreadId.restype = wintypes.DWORD
     user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, ctypes.c_bool]
     user32.AttachThreadInput.restype = ctypes.c_bool
     user32.EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
@@ -250,7 +248,7 @@ def _windows_focus(handle: int) -> bool:
     user32 = ctypes.windll.user32
     _configure_user32(user32)
     # Attach thread input to allow SetForegroundWindow from background
-    current_thread = user32.GetCurrentThreadId()
+    current_thread = ctypes.windll.kernel32.GetCurrentThreadId()
     target_thread = user32.GetWindowThreadProcessId(handle, None)
     if current_thread != target_thread:
         user32.AttachThreadInput(current_thread, target_thread, True)
@@ -290,7 +288,7 @@ def _mac_enumerate() -> list[dict]:
         '''
         result = subprocess.run(
             ["osascript", "-e", script],
-            capture_output=True, text=True, timeout=10
+            capture_output=True, text=True, errors="replace", timeout=10
         )
         windows = []
         for entry in result.stdout.strip().split("\n"):
@@ -329,7 +327,7 @@ def _mac_active() -> dict | None:
         '''
         result = subprocess.run(
             ["osascript", "-e", script],
-            capture_output=True, text=True, timeout=5
+            capture_output=True, text=True, errors="replace", timeout=5
         )
         parts = result.stdout.strip().split("|")
         if len(parts) >= 6:
@@ -368,7 +366,7 @@ def _mac_focus(handle: int) -> bool:
         '''
         result = subprocess.run(
             ["osascript", "-e", script],
-            capture_output=True, text=True, timeout=8
+            capture_output=True, text=True, errors="replace", timeout=8
         )
         return "ok" in (result.stdout or "")
     except Exception:
@@ -395,7 +393,7 @@ def _mac_rect(handle: int) -> dict | None:
         '''
         result = subprocess.run(
             ["osascript", "-e", script],
-            capture_output=True, text=True, timeout=8
+            capture_output=True, text=True, errors="replace", timeout=8
         )
         parts = (result.stdout or "").strip().split("|")
         if len(parts) == 4:
@@ -418,7 +416,7 @@ def _linux_enumerate() -> list[dict]:
         try:
             result = subprocess.run(
                 ["wmctrl", "-l", "-G"],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, errors="replace", timeout=5
             )
             windows = []
             for line in result.stdout.strip().split("\n"):
@@ -441,20 +439,20 @@ def _linux_enumerate() -> list[dict]:
         try:
             ids = subprocess.run(
                 ["xdotool", "search", "--onlyvisible", "--name", ""],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, errors="replace", timeout=5
             ).stdout.split()
             windows = []
             for wid in ids[:60]:
                 try:
                     name = subprocess.run(
                         ["xdotool", "getwindowname", wid],
-                        capture_output=True, text=True, timeout=3
+                        capture_output=True, text=True, errors="replace", timeout=3
                     ).stdout.strip()
                     if not name:
                         continue
                     geom = subprocess.run(
                         ["xdotool", "getwindowgeometry", "--shell", wid],
-                        capture_output=True, text=True, timeout=3
+                        capture_output=True, text=True, errors="replace", timeout=3
                     ).stdout
                     info = {}
                     for ln in geom.split("\n"):
@@ -484,15 +482,15 @@ def _linux_active() -> dict | None:
         try:
             wid = subprocess.run(
                 ["xdotool", "getactivewindow"],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, errors="replace", timeout=5
             ).stdout.strip()
             name = subprocess.run(
                 ["xdotool", "getactivewindow", "getwindowname"],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, errors="replace", timeout=5
             ).stdout.strip()
             geom = subprocess.run(
                 ["xdotool", "getactivewindow", "getwindowgeometry", "--shell"],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, errors="replace", timeout=5
             ).stdout.strip()
             
             info = {}
@@ -521,7 +519,7 @@ def _linux_rect(handle: int) -> dict | None:
     try:
         out = subprocess.run(
             ["xdotool", "getwindowgeometry", "--shell", str(handle)],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, errors="replace", timeout=5,
         ).stdout.strip()
         info = {}
         for line in out.split("\n"):

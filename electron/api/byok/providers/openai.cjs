@@ -5,6 +5,7 @@
 
 const { postJson } = require('./_http.cjs');
 const { API_ENDPOINTS, MAX_TOKENS, resolveModel } = require('../models.cjs');
+const { toOpenAIContent } = require('./_content.cjs');
 
 async function call(apiKey, messageOrMessages, options = {}) {
     const model = resolveModel('chatgpt', null, options.modelId || null);
@@ -16,11 +17,11 @@ async function call(apiKey, messageOrMessages, options = {}) {
         if (filePath && messages.length > 0) {
             const lastMsg = messages[messages.length - 1];
             if (lastMsg.role === 'user') {
-                lastMsg.content = _buildMultimodalContent(lastMsg.content, filePath);
+                lastMsg.content = toOpenAIContent(lastMsg.content, filePath);
             }
         }
     } else {
-        const content = filePath ? _buildMultimodalContent(messageOrMessages, filePath) : messageOrMessages;
+        const content = filePath ? toOpenAIContent(messageOrMessages, filePath) : messageOrMessages;
         messages = [{ role: 'user', content }];
     }
 
@@ -35,10 +36,17 @@ async function call(apiKey, messageOrMessages, options = {}) {
         payload.tools = tools;
     }
 
-    const body = JSON.stringify(payload);
-
     const start = Date.now();
-    const response = await _request(apiKey, body);
+    const response = await postJson(
+        API_ENDPOINTS.chatgpt,
+        {
+            'Content-Type': 'application/json',
+            'Authorization': `Bearer ${apiKey}`,
+        },
+        JSON.stringify(payload),
+        'OpenAI API',
+        { signal: options.signal },
+    );
     const elapsed = Date.now() - start;
 
     const choiceMessage = response.choices?.[0]?.message;
@@ -55,52 +63,6 @@ async function call(apiKey, messageOrMessages, options = {}) {
     }
 
     return { text, toolCalls, model: usedModel, responseTimeMs: elapsed };
-}
-
-function _buildMultimodalContent(message, filePath) {
-    const fs = require('fs');
-    const path = require('path');
-
-    const parts = [];
-    if (Array.isArray(message)) {
-        parts.push(...message);
-    } else {
-        parts.push({ type: 'text', text: message || '' });
-    }
-
-    try {
-        const ext = path.extname(filePath).toLowerCase();
-        const mimeTypes = {
-            '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-            '.gif': 'image/gif', '.webp': 'image/webp',
-        };
-        const mime = mimeTypes[ext];
-
-        if (mime && fs.existsSync(filePath)) {
-            const data = fs.readFileSync(filePath);
-            const base64 = data.toString('base64');
-            parts.push({
-                type: 'image_url',
-                image_url: { url: `data:${mime};base64,${base64}` },
-            });
-        }
-    } catch (e) {
-        console.error('[BYOK/OpenAI] Failed to read file for multimodal:', e.message);
-    }
-
-    return parts;
-}
-
-function _request(apiKey, body) {
-    return postJson(
-        API_ENDPOINTS.chatgpt,
-        {
-            'Content-Type': 'application/json',
-            'Authorization': `Bearer ${apiKey}`,
-        },
-        body,
-        'OpenAI API',
-    );
 }
 
 module.exports = { call };

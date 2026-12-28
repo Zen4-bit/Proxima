@@ -146,17 +146,10 @@ test('Issue 2: JavaScript SDK normalizes baseUrl without duplicate /v1 or traili
 
 test('Issue 2: Python SDKs normalize base_url with single /v1 and preserve gateway prefixes', () => {
     const pythonScript = `
-import sys, os, importlib.util
-
-spec = importlib.util.spec_from_file_location("proxima_top", os.path.abspath("sdk/proxima.py"))
-top_mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(top_mod)
-TopPythonSdk = top_mod.Proxima
-
+import sys, os
 sys.path.insert(0, os.path.abspath("sdk/python"))
 from proxima.client import Proxima as SubPythonSdk
 from proxima.async_client import AsyncProxima as AsyncSubPythonSdk
-
 test_cases = [
     ("http://localhost:3210", "http://localhost:3210/v1/chat/completions", "http://localhost:3210/v1", "http://localhost:3210/api/status"),
     ("http://localhost:3210/", "http://localhost:3210/v1/chat/completions", "http://localhost:3210/v1", "http://localhost:3210/api/status"),
@@ -165,26 +158,18 @@ test_cases = [
     ("https://proxy.internal/gateway", "https://proxy.internal/gateway/v1/chat/completions", "https://proxy.internal/gateway/v1", "https://proxy.internal/gateway/api/status"),
     ("https://proxy.internal/gateway/v1", "https://proxy.internal/gateway/v1/chat/completions", "https://proxy.internal/gateway/v1", "https://proxy.internal/gateway/api/status"),
 ]
-
 for url_in, expected_chat, expected_sub_base, expected_status in test_cases:
-    top_c = TopPythonSdk(base_url=url_in)
-    top_chat_url = top_c._endpoint_url("/v1/chat/completions")
-    assert top_chat_url == expected_chat, f"Top SDK mismatch: {top_chat_url} != {expected_chat}"
-
     sub_c = SubPythonSdk(base_url=url_in)
     assert sub_c.base_url == expected_sub_base, f"Sub SDK base_url mismatch: {sub_c.base_url} != {expected_sub_base}"
-    sub_chat_url = f"{sub_c.base_url}/chat/completions"
-    assert sub_chat_url == expected_chat, f"Sub SDK chat URL mismatch: {sub_chat_url} != {expected_chat}"
-    base_stat = sub_c.base_url[:-3] if sub_c.base_url.endswith("/v1") else sub_c.base_url
-    status_url = f"{base_stat}/api/status"
-    assert status_url == expected_status, f"Sub SDK status URL mismatch: {status_url} != {expected_status}"
-
+    assert sub_c._endpoint_url("/v1/chat/completions") == expected_chat, f"chat URL mismatch for {url_in}"
+    assert sub_c._endpoint_url("/api/status") == expected_status, f"status URL mismatch for {url_in}"
+    legacy = SubPythonSdk(url_in, "sk-legacy", "claude")
+    assert (legacy.base_url, legacy.api_key, legacy.default_model) == (expected_sub_base, "sk-legacy", "claude"), "old single-file argument order"
     async_c = AsyncSubPythonSdk(base_url=url_in)
     assert async_c.base_url == expected_sub_base, f"Async SDK base_url mismatch: {async_c.base_url} != {expected_sub_base}"
-
+    assert async_c._endpoint_url("/api/status") == expected_status
 print("PYTHON_SDK_BASE_URL_OK")
 `;
-
     const pythonEnv = require('../../electron/python-env.cjs');
     const pyExe = pythonEnv.resolveInterpreter() || (process.platform === 'win32' ? 'python' : 'python3');
     const res = spawnSync(pyExe, ['-c', pythonScript], { encoding: 'utf8' });

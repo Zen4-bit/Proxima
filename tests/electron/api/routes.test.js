@@ -53,7 +53,6 @@ function makeHandler(over = {}) {
                 setEnabled: () => {},
             },
             models: { DEFAULT_MODELS: {} },
-            brain: { recall: {}, experience: {}, skills: {}, sessions: {}, getStats: () => ({}) },
             callProvider: async () => ({ text: 'hi', responseTimeMs: 1 }),
         },
         ...over,
@@ -189,8 +188,103 @@ test('POST /v1/byok/keys saves a valid key', async () => {
     assert.equal(calls.json[0].obj.success, true);
 });
 
-test('POST /v1/brain/recall requires key and text', async () => {
+test('the removed /v1/brain routes answer 404', async () => {
     const { handle, calls } = makeHandler();
-    await handle('POST', '/v1/brain/recall', { key: 'k' }, mockRes());
-    assert.equal(calls.error[0].code, 400);
+    await handle('GET', '/v1/brain/stats', {}, mockRes());
+    await handle('POST', '/v1/brain/recall', { key: 'k', text: 't' }, mockRes());
+    assert.deepEqual(calls.error.map((e) => e.code), [404, 404]);
+});
+
+test('function "search" with engine "duckduckgo" runs the direct search, not an AI provider', async () => {
+    let asked = null;
+    let providerCalled = false;
+    const { handle, calls } = makeHandler({
+        searchDDG: async (q) => { asked = q; return { engine: 'bing', results: [{ title: 't' }], totalResults: 1, searchTimeMs: 3 }; },
+        queryProvider: async () => { providerCalled = true; return { text: 'x' }; },
+    });
+    await handle('POST', '/v1/chat/completions', { function: 'search', engine: 'duckduckgo', message: 'weather' }, mockRes());
+    assert.equal(asked, 'weather');
+    assert.equal(providerCalled, false);
+    assert.equal(calls.json[0].obj.model, 'bing', 'the label names the engine that answered');
+    assert.equal(calls.json[0].obj.proxima.engine, 'bing');
+});
+
+test('scrape and ddg_search work even when no AI provider is available', async () => {
+    const { handle, calls } = makeHandler({
+        resolveModels: () => ({ mode: 'error', providers: [], error: 'No providers available' }),
+    });
+    await handle('POST', '/v1/chat/completions', { function: 'scrape', url: 'https://example.com' }, mockRes());
+    assert.equal(calls.error.length, 0, JSON.stringify(calls.error));
+    assert.equal(calls.json[0].obj.model, 'scraper');
+});
+
+test('queryProvider is called with the options object (engine, thinking level, cancel handles)', async () => {
+    let seen = null;
+    const { handle } = makeHandler({
+        resolveModels: () => ({ mode: 'single', providers: ['gemini'], items: [{ label: 'gemini:pro', provider: 'gemini', gemini: 'pro', chatgpt: null, byokModelId: null }] }),
+        queryProvider: async (provider, input, opts) => { seen = { provider, input, opts }; return { text: 'ok', responseTimeMs: 1 }; },
+    });
+    await handle('POST', '/v1/chat/completions', { model: 'gemini:pro', message: 'hi', thinking_level: 'high', conversation_id: 'c-1' }, mockRes());
+    assert.equal(seen.provider, 'gemini');
+    assert.equal(seen.input, 'hi');
+    assert.equal(seen.opts.gemini, 'pro');
+    assert.equal(seen.opts.thinkingLevel, 'high');
+    assert.equal(seen.opts.conversationId, 'c-1');
+    assert.match(seen.opts.requestId, /^rest-/);
+    assert.ok(seen.opts.signal && typeof seen.opts.signal.aborted === 'boolean');
+});
+
+test('a message history is passed through whole; queryProvider decides what a web chat gets', async () => {
+    let input = null;
+    const { handle } = makeHandler({
+        extractMessage: (b) => (Array.isArray(b.messages) ? b.messages[b.messages.length - 1].content : b.message),
+        queryProvider: async (p, i) => { input = i; return { text: 'ok' }; },
+    });
+    const messages = [{ role: 'system', content: 's' }, { role: 'user', content: 'u' }];
+    await handle('POST', '/v1/chat/completions', { messages }, mockRes());
+    assert.deepEqual(input, messages);
+});
+
+test('crew: every agent failing is an error, and a later failure keeps the last good answer', async () => {
+    let n = 0;
+    const failing = makeHandler({
+        resolveModels: () => ({ mode: 'single', providers: ['claude'] }),
+        queryProvider: async () => { throw new Error('offline'); },
+    });
+    await failing.handle('POST', '/v1/chat/completions', { function: 'crew', message: 'task' }, mockRes());
+    assert.equal(failing.calls.error[0].code, 500);
+    assert.match(failing.calls.error[0].msg, /Every crew agent failed/);
+
+    const partial = makeHandler({
+        resolveModels: () => ({ mode: 'single', providers: ['claude'] }),
+        queryProvider: async () => { n += 1; if (n === 3) throw new Error('offline'); return { text: `draft ${n}`, responseTimeMs: 1 }; },
+    });
+    await partial.handle('POST', '/v1/chat/completions', { function: 'crew', message: 'task' }, mockRes());
+    assert.equal(partial.calls.json[0].obj.choices[0].message.content, 'draft 2');
+});
+
+test('debate: "sides" is kept between 2 and 4', async () => {
+    const asked = [];
+    const { handle, calls } = makeHandler({
+        resolveModels: () => ({ mode: 'all', providers: ['claude', 'chatgpt', 'gemini', 'perplexity', 'deepseek'] }),
+        queryProvider: async (p) => { asked.push(p); return { text: p, responseTimeMs: 1 }; },
+    });
+    await handle('POST', '/v1/chat/completions', { function: 'debate', topic: 't', sides: 9 }, mockRes());
+    assert.equal(asked.length, 4);
+    assert.equal(Object.keys(calls.json[0].obj.perspectives).length, 4);
+});
+
+test('POST /v1/byok/keys passes on the plain-text storage warning', async () => {
+    const { handle, calls } = makeHandler({
+        byok: { keys: { isEnabled: () => false, saveKey: () => ({ encrypted: false, warning: 'stored without encryption' }), getStatus: () => ({}), KNOWN_PROVIDERS: [] } },
+    });
+    await handle('POST', '/v1/byok/keys', { provider: 'chatgpt', key: 'sk-x' }, mockRes());
+    assert.equal(calls.json[0].obj.warning, 'stored without encryption');
+});
+
+test('a file path is refused when file reading is off', async () => {
+    const { handle, calls } = makeHandler({ fileReadingAllowed: () => false, FILE_READING_OFF: 'Reading files is turned off.' });
+    await handle('POST', '/v1/chat/completions', { message: 'hi', filePath: process.execPath }, mockRes());
+    assert.equal(calls.error[0].code, 403);
+    assert.match(calls.error[0].msg, /turned off/);
 });

@@ -3,8 +3,8 @@ requires = ["setuptools>=68.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "proxima-sdk"
-version = "1.0.0"
+name = "proxima-gateway"
+version = "1.1.0"
 description = "Python SDK for Proxima AI Gateway — Free, local, OpenAI-compatible AI gateway"
 readme = "README.md"
 license = {text = "MIT"}

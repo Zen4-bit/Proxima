@@ -7,11 +7,32 @@ import { ProviderError, RateLimitError, AuthError, TimeoutError } from '../utils
 const DEFAULT_IPC_PORT = 19222;
 const PORT_SCAN_RANGE = 20;
 
+const APP_NOT_RUNNING = 'The Proxima app is not running. Open Proxima, then try again.';
+
+function appNotRunning(cause) {
+    const err = new Error(APP_NOT_RUNNING);
+    err.code = 'APP_NOT_RUNNING';
+    err.notSent = true;
+    if (cause) err.cause = cause;
+    return err;
+}
+
+function processAlive(pid) {
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (e) {
+        return e.code === 'EPERM';
+    }
+}
+
 export class IPCClient {
-    constructor(port = DEFAULT_IPC_PORT, token = null) {
+    // portSource (optional) returns { port, pid } for the running app, re-read on every connect.
+    constructor(port = DEFAULT_IPC_PORT, token = null, { portSource = null } = {}) {
         this._basePort = port;
         this._lastGoodPort = port;
         this.port = port;
+        this._portSource = portSource;
         this._tokenSource = token;
         this.token = typeof token === 'function' ? null : token;
         this.socket = null;
@@ -53,8 +74,18 @@ export class IPCClient {
             this.socket = null;
         }
 
+        let advertised = null;
+        if (typeof this._portSource === 'function') {
+            try { advertised = this._portSource(); } catch (e) { advertised = null; }
+        }
+        // A dead advertised pid means the app is closed; skip the port scan.
+        if (advertised && Number.isInteger(advertised.pid) && advertised.pid > 0 && !processAlive(advertised.pid)) {
+            throw appNotRunning();
+        }
+
         const candidates = [];
-        if (this._lastGoodPort) candidates.push(this._lastGoodPort);
+        if (advertised && Number.isInteger(advertised.port)) candidates.push(advertised.port);
+        if (this._lastGoodPort && !candidates.includes(this._lastGoodPort)) candidates.push(this._lastGoodPort);
         for (let i = 0; i < PORT_SCAN_RANGE; i++) {
             const p = this._basePort + i;
             if (!candidates.includes(p)) candidates.push(p);
@@ -78,7 +109,11 @@ export class IPCClient {
                 break;
             }
         }
-        throw lastErr || new Error('Could not connect to Agent Hub — is Proxima running?');
+        if (!lastErr || lastErr.code === 'ECONNREFUSED' || lastErr.code === 'ETIMEDOUT') {
+            throw appNotRunning(lastErr);
+        }
+        lastErr.notSent = true;
+        throw lastErr;
     }
 
     _connectToPort(port) {
@@ -91,9 +126,11 @@ export class IPCClient {
                 console.error(`[MCP] Connected to Agent Hub on port ${port}`);
                 resolve(true);
             });
+            // Decode as a stream so a character split across two packets stays intact.
+            socket.setEncoding('utf8');
 
             socket.on('data', (data) => {
-                this.responseBuffer += data.toString();
+                this.responseBuffer += data;
                 this.processBuffer();
             });
 
@@ -168,6 +205,7 @@ export class IPCClient {
         if (!this.connected) {
             await this.connect();
         }
+        if (!this.socket) throw appNotRunning();
 
         const requestId = ++this.requestId;
         const request = { requestId, action, provider, data };
@@ -182,6 +220,8 @@ export class IPCClient {
                 entry.timer = setTimeout(() => {
                     if (this.pendingRequests.has(requestId)) {
                         this.pendingRequests.delete(requestId);
+                        // Cancel in the app too, so a timed-out request is never sent later.
+                        this._cancelInApp(requestId);
                         reject(new Error('Request timed out — no activity from Agent Hub (no heartbeat)'));
                     }
                 }, IDLE_TIMEOUT_MS);
@@ -197,9 +237,17 @@ export class IPCClient {
             } catch (e) {
                 if (entry.timer) clearTimeout(entry.timer);
                 this.pendingRequests.delete(requestId);
+                e.notSent = true;
                 reject(e);
             }
         });
+    }
+
+    _cancelInApp(requestId) {
+        if (!this.socket || this.socket.destroyed) return;
+        const cancel = { requestId: `cancel-${requestId}`, action: 'cancel', provider: null, data: { ipcRequestId: requestId } };
+        if (this.token) cancel.token = this.token;
+        try { this.socket.write(JSON.stringify(cancel) + '\n'); } catch (e) { }
     }
 
     disconnect() {

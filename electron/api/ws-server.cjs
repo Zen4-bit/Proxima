@@ -1,13 +1,17 @@
 // Proxima — WebSocket Server.
 // Bidirectional real-time gateway executing actions on logged-in providers.
 
+const fs = require('fs');
 const { WebSocketServer } = require('ws');
-const byok = require('./byok/index.cjs');
+
+const VERSION = (() => { try { return require('../../package.json').version; } catch { return '0.0.0'; } })();
+const NOT_READY = 'Proxima is still starting. Try again in a moment.';
 
 let handleMCPRequest = null;
 let getEnabledProviders = null;
 let wss = null;
 let security = null;
+let api = {};
 let pingInterval = null;
 const clients = new Map();
 
@@ -25,10 +29,42 @@ const wsStats = {
 let currentHttpServer = null;
 let currentUpgradeListener = null;
 
-function initWebSocket(httpServer, mcpHandler, enabledProvidersFn, securityFns) {
+function _refuse(socket, status) {
+    try { socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\n\r\n`); } catch {}
+    try { socket.destroy(); } catch {}
+}
+
+// Upgrades not meant for /ws (e.g. Java HttpClient's "Upgrade: h2c") are served as plain HTTP.
+function _serveAsHttp(server, request, socket, head) {
+    const lines = [`${request.method} ${request.url} HTTP/${request.httpVersion}`];
+    const raw = request.rawHeaders || [];
+    for (let i = 0; i + 1 < raw.length; i += 2) {
+        const name = raw[i];
+        const value = raw[i + 1];
+        const lower = name.toLowerCase();
+        if (lower === 'upgrade' || lower === 'http2-settings') continue;
+        if (lower === 'connection') {
+            const kept = String(value).split(',').map((s) => s.trim())
+                .filter((t) => t && !/^(upgrade|http2-settings)$/i.test(t));
+            if (kept.length) lines.push(`${name}: ${kept.join(', ')}`);
+            continue;
+        }
+        lines.push(`${name}: ${value}`);
+    }
+    const prefix = Buffer.from(lines.join('\r\n') + '\r\n\r\n', 'latin1');
+    try {
+        socket.unshift(head && head.length ? Buffer.concat([prefix, head]) : prefix);
+        server.emit('connection', socket);
+    } catch (e) {
+        try { socket.destroy(); } catch {}
+    }
+}
+
+function initWebSocket(httpServer, mcpHandler, enabledProvidersFn, securityFns, shared) {
     handleMCPRequest = mcpHandler;
     getEnabledProviders = enabledProvidersFn || (() => []);
     security = securityFns || {};
+    api = shared || {};
     wsStats.startTime = new Date();
 
     if (currentHttpServer && currentUpgradeListener) {
@@ -46,37 +82,36 @@ function initWebSocket(httpServer, mcpHandler, enabledProvidersFn, securityFns) 
     currentUpgradeListener = (request, socket, head) => {
         let url;
         try {
-            url = new URL(request.url, `http://${request.headers.host}`);
+            url = new URL(request.url, 'http://localhost');
         } catch {
             try { socket.destroy(); } catch {}
             return;
         }
 
-        if (url.pathname !== '/ws' && url.pathname !== '/websocket') {
-            socket.destroy();
-            return;
+        const wantsWebSocket = String(request.headers.upgrade || '').toLowerCase() === 'websocket';
+        if (!wantsWebSocket || (url.pathname !== '/ws' && url.pathname !== '/websocket')) {
+            return _serveAsHttp(httpServer, request, socket, head);
+        }
+
+        if (typeof security.isAllowedHost === 'function' && !security.isAllowedHost(request)) {
+            console.warn('[WS] Rejected upgrade for host:', request.headers['host']);
+            return _refuse(socket, '403 Forbidden');
         }
 
         // Drive-by / CSRF origin validation check.
         if (typeof security.isAllowedOrigin === 'function' && !security.isAllowedOrigin(request)) {
             console.warn('[WS] Rejected cross-origin upgrade from origin:', request.headers['origin']);
-            try { socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n'); } catch {}
-            socket.destroy();
-            return;
+            return _refuse(socket, '403 Forbidden');
         }
 
         if (typeof security.isWsAuthorized === 'function' && !security.isWsAuthorized(request, url)) {
             console.warn('[WS] Rejected unauthorized upgrade (missing/invalid API key)');
-            try { socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); } catch {}
-            socket.destroy();
-            return;
+            return _refuse(socket, '401 Unauthorized');
         }
 
         if (clients.size >= MAX_WS_CONNECTIONS) {
             console.warn(`[WS] Rejected upgrade — connection limit reached (${MAX_WS_CONNECTIONS}).`);
-            try { socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n'); } catch {}
-            socket.destroy();
-            return;
+            return _refuse(socket, '503 Service Unavailable');
         }
 
         wss.handleUpgrade(request, socket, head, (ws) => {
@@ -87,13 +122,16 @@ function initWebSocket(httpServer, mcpHandler, enabledProvidersFn, securityFns) 
     currentHttpServer = httpServer;
     httpServer.on('upgrade', currentUpgradeListener);
 
-    wss.on('connection', (ws, request) => {
+    wss.on('connection', (ws) => {
         const clientId = `ws_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
-        
+
         clients.set(clientId, {
             ws,
             connectedAt: new Date(),
-            messageCount: 0
+            messageCount: 0,
+            seq: 0,
+            controller: new AbortController(),
+            inFlight: new Map(),   // requestId -> provider
         });
 
         wsStats.totalConnections++;
@@ -104,7 +142,7 @@ function initWebSocket(httpServer, mcpHandler, enabledProvidersFn, securityFns) 
         sendJSON(ws, {
             type: 'connected',
             clientId,
-            version: '5.5.0',
+            version: VERSION,
             message: 'Connected to Proxima WebSocket',
             timestamp: new Date().toISOString()
         });
@@ -121,14 +159,19 @@ function initWebSocket(httpServer, mcpHandler, enabledProvidersFn, securityFns) 
                 sendJSON(ws, { type: 'error', error: 'Invalid JSON', timestamp: new Date().toISOString() });
                 return;
             }
+            if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
+                sendJSON(ws, { type: 'error', error: 'Send a JSON object with an "action" field', timestamp: new Date().toISOString() });
+                return;
+            }
 
             await handleWSMessage(ws, clientId, msg).catch((e) => {
                 wsStats.totalErrors++;
-                try { sendJSON(ws, { type: 'error', error: e && e.message ? e.message : String(e), timestamp: new Date().toISOString() }); } catch { }
+                try { sendJSON(ws, { type: 'error', id: msg.id, error: e && e.message ? e.message : String(e), timestamp: new Date().toISOString() }); } catch { }
             });
         });
 
         ws.on('close', () => {
+            _stopClientRequests(clientId);
             clients.delete(clientId);
             wsStats.activeConnections = clients.size;
             console.log(`[WS] Client disconnected: ${clientId} (${wsStats.activeConnections} active)`);
@@ -157,6 +200,19 @@ function initWebSocket(httpServer, mcpHandler, enabledProvidersFn, securityFns) 
     console.log('[WS] WebSocket server ready on /ws');
 }
 
+function _stopClientRequests(clientId) {
+    const client = clients.get(clientId);
+    if (!client) return;
+    try { client.controller.abort(); } catch {}
+    if (typeof handleMCPRequest !== 'function') return;
+    for (const [requestId, provider] of client.inFlight) {
+        Promise.resolve()
+            .then(() => handleMCPRequest({ action: 'cancel', provider, data: { requestId } }))
+            .catch(() => {});
+    }
+    client.inFlight.clear();
+}
+
 function closeWebSocket() {
     if (pingInterval) { clearInterval(pingInterval); pingInterval = null; }
     if (currentHttpServer && currentUpgradeListener) {
@@ -166,7 +222,8 @@ function closeWebSocket() {
     }
     currentHttpServer = null;
     currentUpgradeListener = null;
-    for (const { ws } of clients.values()) {
+    for (const [clientId, { ws }] of clients.entries()) {
+        _stopClientRequests(clientId);
         try { ws.terminate(); } catch {}
     }
     clients.clear();
@@ -177,58 +234,76 @@ function closeWebSocket() {
     }
 }
 
-async function queryProvider(provider, message, filePath = null, engine = null, conversationId = null, modelId = null, thinking_level = null) {
-    const byokKey = byok.keys.isEnabled() ? byok.keys.getKey(provider) : null;
-    if (byokKey) {
-        const messages = [{ role: 'user', content: message }];
-        const result = await byok.callProvider(provider, byokKey, messages, {
-            filePath, engine, modelId: modelId || null,
-        });
-        return result.text;
+function _enabled() {
+    try {
+        const list = getEnabledProviders ? getEnabledProviders() : [];
+        return Array.isArray(list) ? list : [];
+    } catch {
+        return [];
     }
-
-    const sendResult = await handleMCPRequest({
-        action: 'sendMessage',
-        provider,
-        data: { message, filePath, engine, conversationId, thinking_level }
-    });
-    
-    if (!sendResult.success) {
-        throw new Error(sendResult.error || `Failed to send to ${provider}`);
-    }
-
-    if (sendResult.response && sendResult.response.length > 0) {
-        return sendResult.response;
-    }
-
-    return '';
 }
 
-function pickBestProvider(preferred) {
-    const enabled = getEnabledProviders ? getEnabledProviders() : [];
-    if (preferred && preferred !== 'auto') {
-        let base = String(preferred).toLowerCase().trim();
-        if (base.includes('@')) base = base.slice(0, base.indexOf('@'));
-        else if (base.includes(':')) base = base.slice(0, base.indexOf(':'));
-        if (['latest', 'flash', 'pro', 'argon'].includes(base) || base.startsWith('gemini')) {
-            return 'gemini';
-        }
-        if (base.startsWith('chatgpt')) {
-            return 'chatgpt';
-        }
+function _pickOne(requested) {
+    if (typeof api.resolveModels !== 'function') return { error: NOT_READY };
+    const r = api.resolveModels(requested || 'auto');
+    if (!r || r.mode === 'error') return { error: (r && r.error) || `Model "${requested}" not available.` };
+    if (r.mode !== 'single' || !r.items || !r.items[0]) return { error: `Pick one model for this action (got "${requested}").` };
+    return { item: r.items[0] };
+}
 
-        if (enabled.includes(preferred)) return preferred;
-        if (enabled.includes(base)) return base;
+function _geminiEngine(item, requested, filePath) {
+    if (item.provider !== 'gemini' || item.byokModelId) return item.gemini || null;
+    const named = typeof requested === 'string' ? requested.toLowerCase().trim() : '';
+    if (!named || named === 'auto' || named === 'gemini') return filePath ? 'pro' : (item.gemini || 'auto');
+    return item.gemini || null;
+}
 
-        const alias = preferred.toLowerCase();
-        const found = enabled.find(p => p.toLowerCase() === alias);
-        if (found) return found;
-        return null;
+function _thinkingLevel(msg) {
+    const raw = msg.thinking_level ?? msg.thinkingLevel ?? msg.reasoning_effort;
+    if (raw === undefined || raw === null || raw === '') return { level: null };
+    const v = String(raw).toLowerCase().trim();
+    if (['none', 'auto', 'default'].includes(v)) return { level: 'default' };
+    if (['low', 'medium', 'high'].includes(v)) return { level: v };
+    return { error: `Unsupported thinking level "${raw}". Use default, low, medium or high.` };
+}
+
+async function _ask(clientId, item, prompt, opts = {}) {
+    if (typeof api.queryProvider !== 'function') throw new Error(NOT_READY);
+    const client = clients.get(clientId);
+    const requestId = `${clientId}-${client ? ++client.seq : Date.now()}`;
+    if (client) client.inFlight.set(requestId, item.provider);
+    try {
+        const result = await api.queryProvider(item.provider, prompt, {
+            gemini: opts.gemini !== undefined ? opts.gemini : (item.gemini || null),
+            chatgpt: item.chatgpt || null,
+            byokModelId: item.byokModelId || null,
+            filePath: opts.filePath || null,
+            conversationId: opts.conversationId || null,
+            thinkingLevel: opts.thinkingLevel || null,
+            requestId,
+            signal: client ? client.controller.signal : null,
+        });
+        return result.text;
+    } finally {
+        if (client) client.inFlight.delete(requestId);
     }
-    const priorityList = ['claude', 'chatgpt', 'gemini', 'perplexity', 'deepseek', 'groq', 'xai', 'openrouter', 'together', 'fireworks', 'mistral', 'nvidia'];
-    const priority = priorityList.find(p => enabled.includes(p));
-    if (priority) return priority;
-    return enabled.length > 0 ? enabled[0] : null;
+}
+
+async function _simpleAction(ws, clientId, requestId, { action, status, requested, prompt, extra = {} }) {
+    const picked = _pickOne(requested);
+    if (picked.error) {
+        sendJSON(ws, { type: 'error', id: requestId, error: picked.error, timestamp: new Date().toISOString() });
+        return;
+    }
+    const provider = picked.item.provider;
+    sendJSON(ws, { type: 'status', id: requestId, status, model: provider, timestamp: new Date().toISOString() });
+    const startTime = Date.now();
+    try {
+        const content = await _ask(clientId, picked.item, prompt);
+        sendJSON(ws, { type: 'response', id: requestId, action, ...extra, model: provider, content, responseTimeMs: Date.now() - startTime, timestamp: new Date().toISOString() });
+    } catch (err) {
+        sendJSON(ws, { type: 'error', id: requestId, model: provider, error: err.message, timestamp: new Date().toISOString() });
+    }
 }
 
 async function handleWSMessage(ws, clientId, msg) {
@@ -243,125 +318,88 @@ async function handleWSMessage(ws, clientId, msg) {
     switch (action) {
         case 'ask':
         case 'chat': {
-            const { model = 'auto', message, filePath = null } = msg;
-            
-            let modelInput = model;
-            let byokModelId = null;
-            if (typeof modelInput === 'string' && modelInput.includes('@')) {
-                const atIdx = modelInput.indexOf('@');
-                byokModelId = modelInput.substring(atIdx + 1);
-                modelInput = modelInput.substring(0, atIdx);
-            }
-
-            if (filePath && (modelInput === 'auto' || !modelInput)) {
-                modelInput = 'gemini';
-            }
-
-            const provider = pickBestProvider(modelInput);
-            if (!provider) {
-                sendJSON(ws, { type: 'error', id: requestId, error: `Model "${modelInput}" not available. Enabled: ${(getEnabledProviders ? getEnabledProviders() : []).join(', ')}` });
+            const model = msg.model || 'auto';
+            const filePath = msg.filePath || null;
+            const message = typeof api.extractMessage === 'function' ? api.extractMessage(msg) : (msg.message || null);
+            if (!message) {
+                sendJSON(ws, { type: 'error', id: requestId, error: 'Missing "message"', timestamp: new Date().toISOString() });
                 return;
             }
 
             if (filePath) {
-                const fs = require('fs');
-                if (!fs.existsSync(filePath)) {
-                    sendJSON(ws, { type: 'error', id: requestId, error: `File not found at local path: ${filePath}` });
+                let stat = null;
+                try { stat = fs.statSync(filePath); } catch {}
+                if (!stat || !stat.isFile()) {
+                    sendJSON(ws, { type: 'error', id: requestId, error: `File not found at local path: ${filePath}`, timestamp: new Date().toISOString() });
+                    return;
+                }
+                if (typeof api.fileReadingAllowed === 'function' && !api.fileReadingAllowed()) {
+                    sendJSON(ws, { type: 'error', id: requestId, error: api.FILE_READING_OFF || 'Reading files is turned off in Proxima.', timestamp: new Date().toISOString() });
                     return;
                 }
             }
 
-            let engine = null;
-            const cleanModel = String(model || 'auto').toLowerCase().trim();
-            if (!byokModelId && provider === 'gemini') {
-                let candidate = cleanModel;
-                if (candidate.startsWith('gemini')) {
-                    candidate = candidate.replace(/^gemini[-:]?/, '');
-                }
-                engine = candidate || (filePath ? 'pro' : 'auto');
-            } else if (!byokModelId && provider === 'chatgpt') {
-                let candidate = cleanModel;
-                if (candidate.startsWith('chatgpt')) {
-                    candidate = candidate.replace(/^chatgpt[-:]?/, '');
-                }
-                engine = candidate || 'auto';
+            const thinking = _thinkingLevel(msg);
+            if (thinking.error) {
+                sendJSON(ws, { type: 'error', id: requestId, error: thinking.error, timestamp: new Date().toISOString() });
+                return;
             }
 
-            const thinkingLevel = msg.thinking_level || msg.thinkingLevel || msg.reasoning_effort || null;
+            let requested = model;
+            if (filePath && (requested === 'auto' || requested === 'all')) {
+                requested = _enabled().includes('gemini') ? 'gemini' : 'auto';
+            }
+            const picked = _pickOne(requested);
+            if (picked.error) {
+                sendJSON(ws, { type: 'error', id: requestId, error: picked.error, timestamp: new Date().toISOString() });
+                return;
+            }
+            const item = picked.item;
 
-            sendJSON(ws, { type: 'status', id: requestId, status: 'processing', model: model || provider, timestamp: new Date().toISOString() });
+            sendJSON(ws, { type: 'status', id: requestId, status: 'processing', model, timestamp: new Date().toISOString() });
 
-            const conversationId = msg.conversationId || msg.conversation_id || msg.sessionId || msg.session_id || null;
             const startTime = Date.now();
             try {
-                const content = await queryProvider(provider, message, filePath, engine, conversationId, byokModelId, thinkingLevel);
-                const responseTimeMs = Date.now() - startTime;
-
+                const content = await _ask(clientId, item, message, {
+                    gemini: _geminiEngine(item, requested, filePath),
+                    filePath,
+                    conversationId: msg.conversationId || msg.conversation_id || msg.sessionId || msg.session_id || null,
+                    thinkingLevel: thinking.level,
+                });
                 sendJSON(ws, {
                     type: 'response',
                     id: requestId,
                     action: 'ask',
-                    model: model || provider,
-                    content,
-                    responseTimeMs,
-                    timestamp: new Date().toISOString()
-                });
-            } catch (err) {
-                sendJSON(ws, { type: 'error', id: requestId, model: model || provider, error: err.message, timestamp: new Date().toISOString() });
-            }
-            break;
-        }
-
-        case 'search': {
-            const { query, message } = msg;
-            const searchQuery = query || message;
-            if (!searchQuery) {
-                sendJSON(ws, { type: 'error', id: requestId, error: 'Missing "query" or "message"' });
-                return;
-            }
-
-            const provider = pickBestProvider('perplexity') || pickBestProvider('auto');
-            if (!provider) {
-                sendJSON(ws, { type: 'error', id: requestId, error: 'No search provider available' });
-                return;
-            }
-
-            sendJSON(ws, { type: 'status', id: requestId, status: 'searching', model: provider, timestamp: new Date().toISOString() });
-
-            const startTime = Date.now();
-            try {
-                const content = await queryProvider(provider, searchQuery);
-                sendJSON(ws, {
-                    type: 'response',
-                    id: requestId,
-                    action: 'search',
-                    model: provider,
+                    model,
+                    provider: item.provider,
                     content,
                     responseTimeMs: Date.now() - startTime,
                     timestamp: new Date().toISOString()
                 });
             } catch (err) {
-                sendJSON(ws, { type: 'error', id: requestId, error: err.message });
+                sendJSON(ws, { type: 'error', id: requestId, model, error: err.message, timestamp: new Date().toISOString() });
             }
+            break;
+        }
+
+        case 'search': {
+            const searchQuery = msg.query || msg.message;
+            if (!searchQuery) {
+                sendJSON(ws, { type: 'error', id: requestId, error: 'Missing "query" or "message"' });
+                return;
+            }
+            const requested = msg.model || (_enabled().includes('perplexity') ? 'perplexity' : 'auto');
+            await _simpleAction(ws, clientId, requestId, { action: 'search', status: 'searching', requested, prompt: searchQuery });
             break;
         }
 
         case 'code': {
             const { description, message, subaction = 'generate', language } = msg;
-            const desc = description || message;
+            const desc = description || message || msg.code;
             if (!desc) {
                 sendJSON(ws, { type: 'error', id: requestId, error: 'Missing "description" or "message"' });
                 return;
             }
-
-            const provider = pickBestProvider(msg.model || 'auto');
-            if (!provider) {
-                sendJSON(ws, { type: 'error', id: requestId, error: 'No provider available' });
-                return;
-            }
-
-            sendJSON(ws, { type: 'status', id: requestId, status: 'coding', model: provider, timestamp: new Date().toISOString() });
-
             const prompts = {
                 generate: `Generate ${language || ''} code for: ${desc}`,
                 review: `Review this code for bugs, improvements, and best practices:\n\n${desc}`,
@@ -370,23 +408,7 @@ async function handleWSMessage(ws, clientId, msg) {
                 debug: `Debug this code and find the issue:\n\n${desc}`
             };
             const prompt = prompts[subaction] || prompts.generate;
-
-            const startTime = Date.now();
-            try {
-                const content = await queryProvider(provider, prompt);
-                sendJSON(ws, {
-                    type: 'response',
-                    id: requestId,
-                    action: 'code',
-                    subaction,
-                    model: provider,
-                    content,
-                    responseTimeMs: Date.now() - startTime,
-                    timestamp: new Date().toISOString()
-                });
-            } catch (err) {
-                sendJSON(ws, { type: 'error', id: requestId, error: err.message });
-            }
+            await _simpleAction(ws, clientId, requestId, { action: 'code', status: 'coding', requested: msg.model, prompt, extra: { subaction } });
             break;
         }
 
@@ -397,101 +419,53 @@ async function handleWSMessage(ws, clientId, msg) {
                 sendJSON(ws, { type: 'error', id: requestId, error: 'Missing "text" or "message"' });
                 return;
             }
-
-            const provider = pickBestProvider(msg.model || 'auto');
-            if (!provider) {
-                sendJSON(ws, { type: 'error', id: requestId, error: 'No provider available' });
-                return;
-            }
-
-            sendJSON(ws, { type: 'status', id: requestId, status: 'translating', model: provider, timestamp: new Date().toISOString() });
-
             const prompt = from
                 ? `Translate the following from ${from} to ${to}:\n\n${input}`
                 : `Translate the following to ${to}:\n\n${input}`;
-
-            const startTime = Date.now();
-            try {
-                const content = await queryProvider(provider, prompt);
-                sendJSON(ws, {
-                    type: 'response',
-                    id: requestId,
-                    action: 'translate',
-                    to, from,
-                    model: provider,
-                    content,
-                    responseTimeMs: Date.now() - startTime,
-                    timestamp: new Date().toISOString()
-                });
-            } catch (err) {
-                sendJSON(ws, { type: 'error', id: requestId, error: err.message });
-            }
+            await _simpleAction(ws, clientId, requestId, { action: 'translate', status: 'translating', requested: msg.model, prompt, extra: { to, from } });
             break;
         }
 
         case 'brainstorm': {
-            const { topic, message } = msg;
-            const subject = topic || message;
+            const subject = msg.topic || msg.message;
             if (!subject) {
                 sendJSON(ws, { type: 'error', id: requestId, error: 'Missing "topic" or "message"' });
                 return;
             }
-
-            const provider = pickBestProvider(msg.model || 'auto');
-            if (!provider) {
-                sendJSON(ws, { type: 'error', id: requestId, error: 'No provider available' });
-                return;
-            }
-
-            sendJSON(ws, { type: 'status', id: requestId, status: 'brainstorming', model: provider, timestamp: new Date().toISOString() });
-
             const prompt = `Brainstorm creative and innovative ideas about: ${subject}\n\nProvide at least 5-8 diverse ideas with brief explanations.`;
-
-            const startTime = Date.now();
-            try {
-                const content = await queryProvider(provider, prompt);
-                sendJSON(ws, {
-                    type: 'response',
-                    id: requestId,
-                    action: 'brainstorm',
-                    model: provider,
-                    content,
-                    responseTimeMs: Date.now() - startTime,
-                    timestamp: new Date().toISOString()
-                });
-            } catch (err) {
-                sendJSON(ws, { type: 'error', id: requestId, error: err.message });
-            }
+            await _simpleAction(ws, clientId, requestId, { action: 'brainstorm', status: 'brainstorming', requested: msg.model, prompt });
             break;
         }
 
         case 'debate': {
-            const { topic, message } = msg;
-            const subject = topic || message;
+            const subject = msg.topic || msg.message;
             if (!subject) {
                 sendJSON(ws, { type: 'error', id: requestId, error: 'Missing "topic" or "message"' });
                 return;
             }
-
-            const enabled = getEnabledProviders ? getEnabledProviders() : [];
-            if (enabled.length === 0) {
-                sendJSON(ws, { type: 'error', id: requestId, error: 'No providers available for debate' });
+            if (typeof api.resolveModels !== 'function') {
+                sendJSON(ws, { type: 'error', id: requestId, error: NOT_READY });
+                return;
+            }
+            const r = api.resolveModels(msg.model || 'all');
+            const debaters = r && r.mode !== 'error' ? (r.items || []) : [];
+            if (debaters.length === 0) {
+                sendJSON(ws, { type: 'error', id: requestId, error: (r && r.error) || 'No providers available for debate', timestamp: new Date().toISOString() });
                 return;
             }
 
-            sendJSON(ws, { type: 'status', id: requestId, status: 'debating', providers: enabled, timestamp: new Date().toISOString() });
+            sendJSON(ws, { type: 'status', id: requestId, status: 'debating', providers: debaters.map((d) => d.label), timestamp: new Date().toISOString() });
 
             const startTime = Date.now();
             const results = {};
-            
-            for (const provider of enabled) {
+            for (const item of debaters) {
                 try {
-                    sendJSON(ws, { type: 'status', id: requestId, status: `asking ${provider}...`, timestamp: new Date().toISOString() });
-                    const content = await queryProvider(provider, `Give your perspective on this topic. Be direct and opinionated:\n\n${subject}`);
-                    results[provider] = content;
+                    sendJSON(ws, { type: 'status', id: requestId, status: `asking ${item.label}...`, timestamp: new Date().toISOString() });
+                    results[item.label] = await _ask(clientId, item, `Give your perspective on this topic. Be direct and opinionated:\n\n${subject}`);
                 } catch (err) {
-                    results[provider] = `Error: ${err.message}`;
+                    results[item.label] = `Error: ${err.message}`;
                 }
+                if (!clients.has(clientId)) return;
             }
 
             sendJSON(ws, {
@@ -509,38 +483,13 @@ async function handleWSMessage(ws, clientId, msg) {
 
         case 'audit':
         case 'security_audit': {
-            const { code, message } = msg;
-            const codeInput = code || message;
+            const codeInput = msg.code || msg.message;
             if (!codeInput) {
                 sendJSON(ws, { type: 'error', id: requestId, error: 'Missing "code" or "message"' });
                 return;
             }
-
-            const provider = pickBestProvider(msg.model || 'auto');
-            if (!provider) {
-                sendJSON(ws, { type: 'error', id: requestId, error: 'No provider available' });
-                return;
-            }
-
-            sendJSON(ws, { type: 'status', id: requestId, status: 'auditing', model: provider, timestamp: new Date().toISOString() });
-
             const prompt = `Perform a security audit on this code. Identify vulnerabilities (SQL injection, XSS, CSRF, etc.), rate severity, and suggest fixes:\n\n${codeInput}`;
-
-            const startTime = Date.now();
-            try {
-                const content = await queryProvider(provider, prompt);
-                sendJSON(ws, {
-                    type: 'response',
-                    id: requestId,
-                    action: 'security_audit',
-                    model: provider,
-                    content,
-                    responseTimeMs: Date.now() - startTime,
-                    timestamp: new Date().toISOString()
-                });
-            } catch (err) {
-                sendJSON(ws, { type: 'error', id: requestId, error: err.message });
-            }
+            await _simpleAction(ws, clientId, requestId, { action: 'security_audit', status: 'auditing', requested: msg.model, prompt });
             break;
         }
 
@@ -556,9 +505,9 @@ async function handleWSMessage(ws, clientId, msg) {
                 data: {
                     ...wsStats,
                     uptime: wsStats.startTime ? Math.floor((Date.now() - wsStats.startTime) / 1000) + 's' : '0s',
-                    enabledProviders: getEnabledProviders ? getEnabledProviders() : [],
-                    clients: Array.from(clients.entries()).map(([id, c]) => ({
-                        id,
+                    enabledProviders: _enabled(),
+                    clients: Array.from(clients.entries()).map(([cid, c]) => ({
+                        id: cid,
                         connectedAt: c.connectedAt.toISOString(),
                         messages: c.messageCount
                     }))
@@ -576,9 +525,14 @@ async function handleWSMessage(ws, clientId, msg) {
                 sendJSON(ws, { type: 'error', id: requestId, error: 'A "model" (provider) is required to reset: chatgpt, claude, gemini, or perplexity.', timestamp: new Date().toISOString() });
                 break;
             }
-            const target = pickBestProvider(requested);
-            if (!target) {
+            const picked = _pickOne(requested);
+            if (picked.error) {
                 sendJSON(ws, { type: 'error', id: requestId, error: `Unknown or disabled provider: ${requested}`, timestamp: new Date().toISOString() });
+                break;
+            }
+            const target = picked.item.provider;
+            if (typeof handleMCPRequest !== 'function') {
+                sendJSON(ws, { type: 'error', id: requestId, error: NOT_READY, timestamp: new Date().toISOString() });
                 break;
             }
             try {
@@ -607,15 +561,4 @@ function sendJSON(ws, data) {
     }
 }
 
-function broadcast(data) {
-    const msg = JSON.stringify(data);
-    if (wss) {
-        wss.clients.forEach(ws => {
-            if (ws.readyState === 1) ws.send(msg);
-        });
-    }
-}
-
-function getWSStats() { return wsStats; }
-
-module.exports = { initWebSocket, closeWebSocket, broadcast, getWSStats, pickBestProvider };
+module.exports = { initWebSocket, closeWebSocket };

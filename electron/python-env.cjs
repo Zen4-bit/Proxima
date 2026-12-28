@@ -8,7 +8,14 @@ const os = require('os');
 const { spawnSync, spawn } = require('child_process');
 
 const IS_WIN = process.platform === 'win32';
-const MIN_PY_MINOR = 10;
+const MIN_PY_MINOR = 11;
+const PROBE_TIMEOUT_MS = 8000;
+const INSTALL_MARKER = 'proxima-install.json';
+
+// Forces UTF-8 so non-ASCII paths survive in Python's output.
+function _pyEnv() {
+    return { ...process.env, PYTHONUTF8: '1', PYTHONIOENCODING: 'utf-8' };
+}
 
 function getAgentSourceDir() {
     const candidates = [];
@@ -68,10 +75,10 @@ function getWheelhouseDir() {
 }
 
 function getBundledWheel() {
-    const dirs = [
-        process.resourcesPath && path.join(process.resourcesPath, 'agent-wheel'),
-        path.join(__dirname, '..', 'build', 'wheels'),
-    ];
+    // In development the source tree is newer than any wheel left in build/wheels.
+    const dirs = app && app.isPackaged
+        ? [process.resourcesPath && path.join(process.resourcesPath, 'agent-wheel')]
+        : [];
     for (const dir of dirs) {
         if (!dir) continue;
         try {
@@ -91,7 +98,7 @@ function venvPythonPath(envDir) {
 function _pythonVersion(exe) {
     try {
         const r = spawnSync(exe, ['-c', 'import sys;print(sys.version_info[0],sys.version_info[1])'], {
-            encoding: 'utf8', timeout: 2000,
+            encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, env: _pyEnv(), windowsHide: true,
         });
         if (r.status !== 0 || !r.stdout) return null;
         const [maj, min] = r.stdout.trim().split(/\s+/).map(Number);
@@ -111,14 +118,13 @@ function findSystemPython() {
         candidates.push(['python3', []]);
         candidates.push(['python3.12', []]);
         candidates.push(['python3.11', []]);
-        candidates.push(['python3.10', []]);
         candidates.push(['python', []]);
     }
 
     for (const [cmd, prefixArgs] of candidates) {
         try {
             const probe = spawnSync(cmd, [...prefixArgs, '-c', 'import sys;print(sys.executable)'], {
-                encoding: 'utf8', timeout: 2000,
+                encoding: 'utf8', timeout: PROBE_TIMEOUT_MS, env: _pyEnv(), windowsHide: true,
             });
             if (probe.status === 0 && probe.stdout) {
                 const exe = probe.stdout.trim().split('\n').pop().trim();
@@ -160,7 +166,7 @@ function _spawnAsync(cmd, args, { cwd, timeout = 0 } = {}) {
     return new Promise((resolve) => {
         let proc;
         try {
-            proc = spawn(cmd, args, { cwd, windowsHide: true, detached: !IS_WIN });
+            proc = spawn(cmd, args, { cwd, windowsHide: true, detached: !IS_WIN, env: _pyEnv() });
         } catch (e) {
             resolve({ status: -1, stdout: '', stderr: String(e && e.message || e) });
             return;
@@ -210,12 +216,13 @@ function isInterpreterUsable(exe, requireAgent = false) {
     try {
         if (!fs.existsSync(exe)) return false;
         const code = requireAgent
-            ? 'import sys, proxima_agent; sys.exit(0)'
-            : 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)';
+            ? 'import sys, mcp.server.mcpserver, proxima_agent.mcp_server.policy; sys.exit(0)'
+            : 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)';
         const r = spawnSync(exe, ['-c', code], {
             encoding: 'utf8',
-            timeout: 3000,
+            timeout: 15000,
             windowsHide: true,
+            env: _pyEnv(),
         });
         return r.status === 0;
     } catch {
@@ -223,9 +230,43 @@ function isInterpreterUsable(exe, requireAgent = false) {
     }
 }
 
+function _installIdentity() {
+    const parts = [];
+    const wheel = getBundledWheel();
+    if (wheel) {
+        try { parts.push(`wheel=${path.basename(wheel)}:${fs.statSync(wheel).size}`); } catch { }
+    }
+    const agentDir = getAgentSourceDir();
+    if (agentDir) {
+        try {
+            const crypto = require('crypto');
+            const toml = fs.readFileSync(path.join(agentDir, 'pyproject.toml'));
+            parts.push('requirements=' + crypto.createHash('sha256').update(toml).digest('hex').slice(0, 16));
+        } catch { }
+    }
+    return parts.join(';') || 'unknown';
+}
+
+function _installedIdentity(envDir) {
+    try {
+        return JSON.parse(fs.readFileSync(path.join(envDir, INSTALL_MARKER), 'utf8')).identity || null;
+    } catch {
+        return null;
+    }
+}
+
+function _markInstalled(envDir) {
+    try {
+        fs.writeFileSync(path.join(envDir, INSTALL_MARKER), JSON.stringify({ identity: _installIdentity(), installedAt: Date.now() }));
+    } catch (e) {
+        console.warn('[PyEnv] Could not save install marker:', e.message);
+    }
+}
+
 function getReadyInterpreter() {
     const envDir = getManagedEnvDir();
     const py = venvPythonPath(envDir);
+    if (_installedIdentity(envDir) !== _installIdentity()) return null;
     if (isInterpreterUsable(py, true)) return py;
     return null;
 }
@@ -254,7 +295,7 @@ function ensureEnvironmentAsync(onProgress = () => { }) {
             _state = {
                 status: 'missing-python',
                 pythonPath: null,
-                message: 'Python 3.10+ is required but was not found. Please install Python 3.10 or newer from https://www.python.org/downloads/ (on Windows, enable "Add Python to PATH" during install) and restart Proxima.',
+                message: 'Python 3.11+ is required but was not found. Please install Python 3.11 or newer from https://www.python.org/downloads/ (on Windows, enable "Add Python to PATH" during install) and restart Proxima.',
             };
             log(_state.message);
             return { ok: false, pythonPath: null, status: 'missing-python' };
@@ -275,46 +316,71 @@ async function _provisionWithBase(basePython, bundled, agentDir, log) {
 
     try {
         const py = venvPythonPath(envDir);
-        if (!fs.existsSync(py)) {
+
+        const createVenv = async () => {
             log(`Creating venv at ${envDir}`);
             fs.mkdirSync(path.dirname(envDir), { recursive: true });
             const venv = await _spawnAsync(basePython, ['-m', 'venv', envDir], { timeout: 120000 });
             if (venv.status !== 0) {
                 throw new Error(`venv creation failed: ${(venv.stderr || venv.stdout || '').trim()}`);
             }
-        }
+        };
+        const removeVenv = () => {
+            try { fs.rmSync(envDir, { recursive: true, force: true }); } catch (e) { log(`Could not remove the old environment: ${e.message}`); }
+        };
 
-        await _spawnAsync(
-            py,
-            ['-m', 'pip', 'install', '--disable-pip-version-check', '--upgrade', 'pip'],
-            { timeout: 120000 }
-        );
+        let fresh = false;
+        if (fs.existsSync(envDir) && !isInterpreterUsable(py)) {
+            log('The Python environment is damaged; creating it again');
+            removeVenv();
+        }
+        if (!fs.existsSync(py)) {
+            await createVenv();
+            fresh = true;
+        }
 
         const bundledWheel = getBundledWheel();
         const wheelhouse = getWheelhouseDir();
-        let install;
 
-        if (bundledWheel) {
-            log(`Installing proxima-agent from bundled wheel: ${path.basename(bundledWheel)}`);
-            install = await _spawnAsync(
-                py,
-                ['-m', 'pip', 'install', '--disable-pip-version-check', '--retries', '5', bundledWheel],
-                { timeout: 600000 }
-            );
-        } else if (wheelhouse) {
-            log('Installing proxima-agent from offline wheelhouse…');
-            install = await _spawnAsync(
-                py,
-                ['-m', 'pip', 'install', '--disable-pip-version-check', '--no-index', '--find-links', wheelhouse, '.'],
-                { cwd: agentDir, timeout: 600000 }
-            );
-        } else {
+        // Best effort: the install below works with the existing pip when offline.
+        await _spawnAsync(
+            py,
+            ['-m', 'pip', 'install', '--disable-pip-version-check', '--retries', '0', '--timeout', '8', '--upgrade', 'pip'],
+            { timeout: 60000 }
+        );
+
+        const pipInstall = (extra, opts) => _spawnAsync(
+            py, ['-m', 'pip', 'install', '--disable-pip-version-check', ...extra], { timeout: 600000, ...opts });
+
+        const installAgent = async () => {
+            // Uninstall first so pip reinstalls even when the version number is unchanged.
+            await _spawnAsync(py, ['-m', 'pip', 'uninstall', '-y', '--disable-pip-version-check', 'proxima-agent'], { timeout: 120000 });
+            if (bundledWheel) {
+                log(`Installing proxima-agent from bundled wheel: ${path.basename(bundledWheel)}`);
+                if (wheelhouse) {
+                    const offline = await pipInstall(['--no-index', '--find-links', wheelhouse, bundledWheel]);
+                    if (offline.status === 0) return offline;
+                    log('Some packages are not in the bundled set; downloading them…');
+                    return pipInstall(['--retries', '5', '--find-links', wheelhouse, bundledWheel]);
+                }
+                return pipInstall(['--retries', '5', bundledWheel]);
+            }
+            if (wheelhouse) {
+                log('Installing proxima-agent from offline wheelhouse…');
+                const offline = await pipInstall(['--no-index', '--find-links', wheelhouse, '.'], { cwd: agentDir });
+                if (offline.status === 0) return offline;
+                return pipInstall(['--retries', '5', '--find-links', wheelhouse, '.'], { cwd: agentDir });
+            }
             log('Installing proxima-agent from source (dev mode)…');
-            install = await _spawnAsync(
-                py,
-                ['-m', 'pip', 'install', '--disable-pip-version-check', '--retries', '5', '.'],
-                { cwd: agentDir, timeout: 600000 }
-            );
+            return pipInstall(['--retries', '5', '.'], { cwd: agentDir });
+        };
+
+        let install = await installAgent();
+        if (install.status !== 0 && !fresh) {
+            log('Install failed; trying again in a fresh environment');
+            removeVenv();
+            await createVenv();
+            install = await installAgent();
         }
 
         if (install.status !== 0) {
@@ -324,11 +390,12 @@ async function _provisionWithBase(basePython, bundled, agentDir, log) {
             );
         }
 
-        const verify = await _spawnAsync(py, ['-c', 'import proxima_agent'], { timeout: 15000 });
+        const verify = await _spawnAsync(py, ['-c', 'import mcp.server.mcpserver, proxima_agent.mcp_server.policy'], { timeout: 30000 });
         if (verify.status !== 0) {
-            throw new Error('agent installed but import failed');
+            throw new Error(`agent installed but import failed: ${(verify.stderr || '').trim().slice(-300)}`);
         }
 
+        _markInstalled(envDir);
         _state = { status: 'ready', pythonPath: py, message: 'Python environment ready' };
         log('Python environment ready');
         return { ok: true, pythonPath: py, status: 'ready' };

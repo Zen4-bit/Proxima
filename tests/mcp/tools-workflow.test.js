@@ -79,6 +79,33 @@ test('proxima_cost_report: formats the token/cost report', async () => {
     assert.match(textOf(res), /Money Saved: \$0\.10/);
 });
 
+test('proxima_cost_report: with your own API keys it shows a cost, not savings', async () => {
+    const h = registerModule(register, {
+        deps: workflowDeps(),
+        ipcReply: (action) => (action === 'getByokStatus' ? { success: true, enabled: true, providers: [] } : { success: true }),
+    });
+    const text = textOf(await h.tools.get('proxima_cost_report').handler({}));
+    assert.match(text, /Estimated API Cost: \$0\.10/);
+    assert.doesNotMatch(text, /Money Saved|You saved/);
+});
+
+test('run_workflow: a failed step has no "undefined" preview and providers are lower-cased', async () => {
+    let seenSteps = null;
+    const h = registerModule(register, {
+        deps: workflowDeps({
+            workflowEngine: {
+                execute: async ({ steps }) => {
+                    seenSteps = steps;
+                    return { status: 'failed', finalOutput: '', summary: 's', steps: [{ step: 1, task: 'do', provider: 'claude', error: 'down' }] };
+                },
+            },
+        }),
+    });
+    const parsed = JSON.parse(textOf(await h.tools.get('run_workflow').handler({ steps: [{ task: 'do', provider: 'Claude' }] })));
+    assert.equal(parsed.steps[0].responsePreview, null);
+    assert.equal(seenSteps[0].provider, 'claude');
+});
+
 test('proxima_agentic_status: aggregates subsystem stats into a status report', async () => {
     const h = registerModule(register, { enabled: ['claude'], deps: workflowDeps() });
     const res = await h.tools.get('proxima_agentic_status').handler({});

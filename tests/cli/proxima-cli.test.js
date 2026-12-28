@@ -226,3 +226,49 @@ test('usageError(): sets process.exitCode = 1', () => {
         process.exitCode = prev;
     }
 });
+
+test('parseArgs: --file can be given more than once', () => {
+    const r = cli.parseArgs(['node', 'proxima', 'ask', 'hi', '--file', 'a.txt', '--file', 'b.png', '--file', 'c.md']);
+    assert.deepEqual(r.flags.file, ['a.txt', 'b.png', 'c.md']);
+    const one = cli.parseArgs(['node', 'proxima', 'ask', 'hi', '--file', 'a.txt']);
+    assert.equal(one.flags.file, 'a.txt');
+});
+
+test('apiRequest: sends the API key from PROXIMA_API_KEY as a Bearer token', async () => {
+    let auth = null;
+    currentHandler = (req, res) => {
+        auth = req.headers['authorization'];
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+    };
+    const prev = process.env.PROXIMA_API_KEY;
+    process.env.PROXIMA_API_KEY = 'sk-cli-test';
+    try {
+        await cli.apiRequest('GET', '/api/status');
+        assert.equal(auth, 'Bearer sk-cli-test');
+        assert.equal(cli.resolveApiKey(), 'sk-cli-test');
+    } finally {
+        if (prev === undefined) delete process.env.PROXIMA_API_KEY; else process.env.PROXIMA_API_KEY = prev;
+    }
+});
+
+test('apiRequest: a 401 tells the user how to pass the key', async () => {
+    currentHandler = (req, res) => {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'Invalid or missing API key' } }));
+    };
+    await assert.rejects(() => cli.apiRequest('GET', '/api/status'), /PROXIMA_API_KEY/);
+});
+
+test('apiRequest: multi-byte text split across packets arrives intact', async () => {
+    const text = 'नमस्ते दुनिया '.repeat(400);
+    currentHandler = (req, res) => {
+        const buf = Buffer.from(JSON.stringify({ text }), 'utf8');
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        // Split inside a multi-byte character on purpose.
+        res.write(buf.subarray(0, 1001));
+        setTimeout(() => res.end(buf.subarray(1001)), 20);
+    };
+    const { data } = await cli.apiRequest('GET', '/x');
+    assert.equal(data.text, text);
+});

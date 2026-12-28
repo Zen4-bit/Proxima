@@ -866,6 +866,7 @@
         var buffer = '';
         var idleTimer = null;
         var stalled = false;
+        var finished = false;
 
         function watchIdle() {
             clearTimeout(idleTimer);
@@ -890,7 +891,7 @@
                     var line = lines[i];
                     if (!line.startsWith('data: ')) continue;
                     var data = line.slice(6).trim();
-                    if (data === '[DONE]') continue;
+                    if (data === '[DONE]') { finished = true; continue; }
 
                     try {
                         var parsed = JSON.parse(data);
@@ -921,12 +922,14 @@
                             }
 
                             if (parsed.message.status === 'finished_successfully' && parsed.message.end_turn === true && fullText.length > 0) {
+                                finished = true;
                                 reader.cancel().catch(function () { });
                                 break;
                             }
                         }
 
                         if (parsed.type === 'message_stream_complete' && fullText.length > 0) {
+                            finished = true;
                             reader.cancel().catch(function () { });
                             break;
                         }
@@ -944,6 +947,9 @@
 
         if (stalled) {
             throw new Error('ChatGPT answer stalled (no data for 45s) — try again');
+        }
+        if (!finished && fullText.length > 0) {
+            throw new Error('ChatGPT stopped before finishing the answer (the connection was cut)');
         }
         return fullText;
     }
@@ -1013,11 +1019,7 @@
                 if (!settled) {
                     settled = true;
                     cleanup();
-                    if (fullText.trim().length > 10) {
-                        resolve(fullText);
-                    } else {
-                        reject(new Error('ChatGPT WebSocket closed before response completed'));
-                    }
+                    reject(new Error('ChatGPT stopped before finishing the answer (the connection was cut)'));
                 }
             });
 
@@ -1172,7 +1174,34 @@
         return fileId;
     }
 
+    var _activeController = null;
+    var _userAborted = false;
+
+    function abort() {
+        var c = _activeController;
+        _activeController = null;
+        if (!c) return false;
+        _userAborted = true;
+        try { c.abort(); } catch (e) { }
+        return true;
+    }
+
     async function send(message, engine, attachments, sessionId, _isRecovery) {
+        _userAborted = false;
+        try {
+            return await _send(message, engine, attachments, sessionId, _isRecovery);
+        } catch (e) {
+            if (_userAborted) throw new Error('Request cancelled by user');
+            if (e && (e.name === 'AbortError' || /request aborted/i.test(e.message || ''))) {
+                throw new Error('ChatGPT did not answer in time (timed out)');
+            }
+            throw e;
+        } finally {
+            _activeController = null;
+        }
+    }
+
+    async function _send(message, engine, attachments, sessionId, _isRecovery) {
         activateSession(sessionId);
 
         var token = await _getToken();
@@ -1410,22 +1439,29 @@
         if (_conversationId) legacyPayload.conversation_id = _conversationId;
 
         var controller = new AbortController();
+        _activeController = controller;
         var timeoutId = setTimeout(function () { controller.abort(); }, TIMEOUT);
 
         // Try /backend-api/f/conversation first, then fallback to /backend-api/conversation
-        var res = await fetch('/backend-api/f/conversation', {
-            method: 'POST',
-            credentials: 'include',
-            headers: headers,
-            body: JSON.stringify(modernPayload),
-            signal: controller.signal
-        }).catch(function () { return null; });
+        // Only a 404 falls back: a request that failed in transit may already be posted.
+        var res;
+        try {
+            res = await fetch('/backend-api/f/conversation', {
+                method: 'POST',
+                credentials: 'include',
+                headers: headers,
+                body: JSON.stringify(modernPayload),
+                signal: controller.signal
+            });
+        } catch (sendErr) {
+            clearTimeout(timeoutId);
+            throw sendErr;
+        }
 
         var usedEndpoint = '/backend-api/f/conversation';
         var usedPayload = modernPayload;
 
-        // If f/conversation failed (e.g. 404 in unit test mocks or proxy environments), fallback
-        if (!res || (res.status === 404 && (!_conversationId || !res.ok))) {
+        if (res.status === 404) {
             var checkErr = '';
             try {
                 if (res && typeof res.clone === 'function') {
@@ -1470,6 +1506,7 @@
             }
 
             var retryController = new AbortController();
+            _activeController = retryController;
             var retryTimeoutId = setTimeout(function () { retryController.abort(); }, TIMEOUT);
             res = await fetch(usedEndpoint, {
                 method: 'POST',
@@ -1511,6 +1548,7 @@
                 recPayload.parent_message_id = 'client-created-root';
 
                 var recController = new AbortController();
+                _activeController = recController;
                 var recTimeoutId = setTimeout(function () { recController.abort(); }, TIMEOUT);
                 var recRes = await fetch(usedEndpoint, {
                     method: 'POST',
@@ -1573,13 +1611,15 @@
     }
 
     function newConversation(sessionId) {
-        var sessionsToDelete = sessionId ? [sessionId] : ['default', 'mcp-session', _currentSessionId].filter(Boolean);
+        var sessionsToDelete = sessionId ? [sessionId] : ['default', 'mcp-session'];
         for (var s = 0; s < sessionsToDelete.length; s++) {
             delete _sessions[sessionsToDelete[s]];
         }
-        _conversationId = null;
-        _parentMessageId = null;
-        _currentSessionId = null;
+        if (!_currentSessionId || sessionsToDelete.indexOf(_currentSessionId) !== -1) {
+            _conversationId = null;
+            _parentMessageId = null;
+            _currentSessionId = null;
+        }
         try {
             localStorage.setItem('proxima_chatgpt_sessions', JSON.stringify(_sessions));
         } catch (e) { }
@@ -1589,6 +1629,7 @@
 
     window.__proximaChatGPT = {
         send: send,
+        abort: abort,
         newConversation: newConversation,
         uploadFileToChatGPT: uploadFileToChatGPT,
         getModels: function () { return _fetchModelsMetadata(); },

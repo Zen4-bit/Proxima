@@ -92,7 +92,7 @@ def note_screenshot(path: str) -> str:
         if not ok:
             return ""
         _write_slot(ap, note="")
-        return " — auto-attached; the model will see this image next message."
+        return " — the image is returned with this result."
     except Exception:
         return ""
 

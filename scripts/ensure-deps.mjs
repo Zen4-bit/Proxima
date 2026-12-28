@@ -23,7 +23,33 @@ function depsLookInstalled() {
     return true;
 }
 
+// node_modules/electron can exist without its binary after an interrupted download.
+function electronReady() {
+    if (process.env.ELECTRON_OVERRIDE_DIST_PATH || process.env.ELECTRON_SKIP_BINARY_DOWNLOAD) return true;
+    try {
+        const exe = readFileSync(join(NM, 'electron', 'path.txt'), 'utf8').trim();
+        return exe.length > 0 && existsSync(join(NM, 'electron', 'dist', exe));
+    } catch {
+        return false;
+    }
+}
+
+function repairElectron() {
+    if (electronReady()) return true;
+    const installer = join(NM, 'electron', 'install.js');
+    if (!existsSync(installer)) return false;
+    console.log('[proxima] Electron app files are missing — downloading them (one-time)…');
+    const r = spawnSync(process.execPath, [installer], { cwd: join(NM, 'electron'), stdio: 'inherit' });
+    return r.status === 0 && electronReady();
+}
+
+function electronFailed() {
+    console.error('[proxima] Electron could not be downloaded. Check your internet connection (or set ELECTRON_MIRROR to a download mirror), then run:  npm install');
+    process.exit(1);
+}
+
 if (depsLookInstalled()) {
+    if (!repairElectron()) electronFailed();
     process.exit(0);
 }
 
@@ -45,4 +71,5 @@ if (r.status !== 0) {
     console.error('[proxima] Automatic "npm install" failed. Please run it manually:  npm install');
     process.exit(r.status || 1);
 }
+if (!repairElectron()) electronFailed();
 console.log('[proxima] Dependencies ready. Starting…');

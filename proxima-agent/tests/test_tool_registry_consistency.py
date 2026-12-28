@@ -1,21 +1,6 @@
-"""Drift-protection tests for the agent's tool registries.
-
-There are two intentional registry views:
-  - tools/registry.py::TOOL_REGISTRY        — granular tool catalog (prompts,
-    health, parallel-safety). Internal/metadata.
-  - prompt/dynamic_session_prompt._TOOL_REGISTRY — the agent-facing 8-capability
-    discovery view (list_tools/describe_tool injected into the worker).
-
-These tests guarantee that everything either registry PROMISES actually exists
-and is importable — so the agent never gets an ImportError/AttributeError when
-it follows the tool docs — and that the agent-facing discovery functions are a
-single source of truth (same callables in code_env and the worker namespace).
-
-Run:  python -m unittest tests.test_tool_registry_consistency  (from proxima-agent/)
-"""
+"""Drift-protection tests for the agent's tool registry."""
 import importlib
 import inspect
-import os
 import unittest
 
 
@@ -56,39 +41,32 @@ class TestRegistryCatalog(unittest.TestCase):
         self.assertEqual(problems, [], "registry catalog drift:\n" + "\n".join(problems))
 
 
-class TestDynamicDiscovery(unittest.TestCase):
-    """The agent-facing discovery view must be importable and consistent."""
+class TestDiscovery(unittest.TestCase):
+    """Discovery helpers available inside run_python."""
 
-    def test_dynamic_registry_imports_resolve(self):
-        from proxima_agent.prompt import dynamic_session_prompt as D
+    def test_every_category_import_line_runs(self):
+        from proxima_agent.tools import registry as R
         problems = []
-        for cat, info in D._TOOL_REGISTRY.items():
+        for cat in R.TOOL_REGISTRY:
             try:
-                exec(info["import"], {})
+                exec(R.import_for(cat), {})
             except Exception as e:
-                problems.append(f"{cat}: import fails -> {info['import']!r}: {e}")
-        self.assertEqual(problems, [], "dynamic registry import drift:\n" + "\n".join(problems))
+                problems.append(f"{cat}: {R.import_for(cat)!r}: {e}")
+        self.assertEqual(problems, [], "import drift:\n" + "\n".join(problems))
 
-    def test_capability_blocks_exist(self):
-        from proxima_agent.prompt import dynamic_session_prompt as D
-        blocks_dir = os.path.join(os.path.dirname(D.__file__), "blocks", "capabilities")
-        missing = [c for c in sorted(D._ALL_CAPABILITIES)
-                   if not os.path.exists(os.path.join(blocks_dir, f"{c}.txt"))]
-        self.assertEqual(missing, [], f"missing capability blocks: {missing}")
-
-    def test_discovery_is_single_source_of_truth(self):
-        # code_env must expose the SAME friendly, string-returning discovery
-        # callables that the worker namespace injects — not the dict-returning
-        # registry variants (which would crash on an unknown category).
-        from proxima_agent.prompt import dynamic_session_prompt as D
+    def test_code_env_exposes_registry_discovery(self):
+        from proxima_agent.tools import registry as R
         import proxima_agent.tools.code_env as CE
-        self.assertIs(CE.list_tools, D.list_tools)
-        self.assertIs(CE.describe_tool, D.describe_tool)
-        # Unknown category returns a helpful string, never raises.
+        self.assertIs(CE.list_tools, R.list_tools)
+        self.assertIs(CE.describe_tool, R.describe_tool)
+        self.assertIn("browser", CE.list_tools())
         out = CE.describe_tool("definitely_not_a_real_category")
         self.assertIsInstance(out, str)
         self.assertIn("Unknown category", out)
 
+    def test_describe_tool_includes_import_line(self):
+        from proxima_agent.tools import registry as R
+        self.assertIn("ChromeBrowser", R.describe_tool("browser"))
 
 class TestDesktopBackends(unittest.TestCase):
     """Desktop() is a factory; verify each OS backend class actually implements

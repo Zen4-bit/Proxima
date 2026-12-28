@@ -2,24 +2,22 @@ name: CI
 
 on:
   push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+    branches: [main, "dependabot/**"]
 
 jobs:
   build:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: 20
 
       - name: Install dependencies (skip native builds)
-        run: npm install --ignore-scripts
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Check MCP server syntax
         run: node --check src/mcp/index.js

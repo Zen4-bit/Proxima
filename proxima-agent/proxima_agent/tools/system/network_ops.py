@@ -18,6 +18,41 @@ _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 _MAX_RESPONSE_CHARS = 50000
 
 
+def _is_non_public(ip) -> bool:
+    """True for loopback, private, CGNAT, link-local, metadata and other non-public addresses."""
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_reserved
+        or ip.is_multicast
+        or ip.is_unspecified
+        or not ip.is_global
+    )
+
+
+def _proxy_endpoints() -> set:
+    """(host, port) pairs of the configured system proxies."""
+    found = set()
+    try:
+        proxies = urllib.request.getproxies()
+    except Exception:
+        return found
+    for scheme, value in proxies.items():
+        if scheme == "no" or not value:
+            continue
+        try:
+            p = urlparse(value if "://" in value else "http://" + value)
+            if p.hostname:
+                found.add((p.hostname.lower(), p.port or (443 if p.scheme == "https" else 80)))
+        except ValueError:
+            continue
+    return found
+
+
 def _validate_url(url):
     try:
         parsed = urlparse(url)
@@ -34,8 +69,9 @@ def _validate_url(url):
 
     try:
         infos = socket.getaddrinfo(host, parsed.port, proto=socket.IPPROTO_TCP)
-    except Exception as e:
-        return f"✗ Blocked: cannot resolve host '{host}' ({e})"
+    except Exception:
+        return (f"✗ Could not find the server '{host}' (the name does not resolve). "
+                "Check the address and the internet connection.")
 
     seen = set()
     for info in infos:
@@ -48,14 +84,7 @@ def _validate_url(url):
         except ValueError:
             return f"✗ Blocked: unparseable address '{addr}' for host '{host}'"
 
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_reserved
-            or ip.is_multicast
-            or ip.is_unspecified
-        ):
+        if _is_non_public(ip):
             return (
                 f"✗ Blocked: host '{host}' resolves to non-public address "
                 f"{addr} (SSRF protection)"
@@ -86,10 +115,7 @@ def _resolve_safe_ip(host: str) -> str:
             ip = ipaddress.ip_address(addr)
         except ValueError:
             raise urllib.error.URLError(f"unparseable address '{addr}' for host '{host}'")
-        if (
-            ip.is_private or ip.is_loopback or ip.is_link_local
-            or ip.is_reserved or ip.is_multicast or ip.is_unspecified
-        ):
+        if _is_non_public(ip):
             raise urllib.error.URLError(
                 f"host '{host}' resolves to non-public address {addr} (SSRF protection)"
             )
@@ -101,12 +127,18 @@ def _resolve_safe_ip(host: str) -> str:
     return safe_ip
 
 
+def _connect_address(conn) -> str:
+    """A configured proxy is used as is (it may be local); any other host must be public."""
+    if (str(conn.host).lower(), conn.port) in _proxy_endpoints():
+        return conn.host
+    return _resolve_safe_ip(conn.host)
+
+
 class _SafeHTTPConnection(http.client.HTTPConnection):
 
     def connect(self):
-        ip = _resolve_safe_ip(self.host)
         self.sock = socket.create_connection(
-            (ip, self.port), self.timeout, self.source_address
+            (_connect_address(self), self.port), self.timeout, self.source_address
         )
         if getattr(self, "_tunnel_host", None):
             self._tunnel()
@@ -115,15 +147,16 @@ class _SafeHTTPConnection(http.client.HTTPConnection):
 class _SafeHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self):
-        ip = _resolve_safe_ip(self.host)
         sock = socket.create_connection(
-            (ip, self.port), self.timeout, self.source_address
+            (_connect_address(self), self.port), self.timeout, self.source_address
         )
-        if getattr(self, "_tunnel_host", None):
+        tunnel_host = getattr(self, "_tunnel_host", None)
+        if tunnel_host:
             self.sock = sock
             self._tunnel()
             sock = self.sock
-        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)
+        # Through a proxy the certificate belongs to the real site, not the proxy.
+        self.sock = self._context.wrap_socket(sock, server_hostname=tunnel_host or self.host)
 
 
 class _SafeHTTPHandler(urllib.request.HTTPHandler):
@@ -140,12 +173,34 @@ class _SafeHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_SafeHTTPSConnection, req, **kwargs)
 
 
+def make_opener(allow_local: bool = False):
+    """http/https-only opener; without allow_local every address, redirects included, must be public."""
+    od = urllib.request.OpenerDirector()
+    handlers = [urllib.request.ProxyHandler(), urllib.request.UnknownHandler(),
+                urllib.request.HTTPDefaultErrorHandler(), urllib.request.HTTPErrorProcessor()]
+    if allow_local:
+        handlers += [urllib.request.HTTPHandler(), urllib.request.HTTPSHandler(),
+                     urllib.request.HTTPRedirectHandler()]
+    else:
+        handlers += [_SafeHTTPHandler(), _SafeHTTPSHandler(), _ValidatingRedirectHandler()]
+    for h in handlers:
+        od.add_handler(h)
+    return od
+
+
 def _build_opener():
-    return urllib.request.build_opener(
-        _SafeHTTPHandler(),
-        _SafeHTTPSHandler(),
-        _ValidatingRedirectHandler(),
-    )
+    return make_opener(False)
+
+
+def check_scheme(url) -> str | None:
+    """Error text unless the URL is http or https."""
+    try:
+        scheme = (urlparse(url).scheme or "").lower()
+    except Exception as e:
+        return f"✗ Blocked: invalid URL ({e})"
+    if scheme not in _ALLOWED_SCHEMES:
+        return f"✗ Only http and https addresses can be used here (got '{scheme or 'no scheme'}')."
+    return None
 
 
 def _read_capped(resp) -> str:
@@ -190,20 +245,42 @@ def http_post(url, data=None, json_data=None, headers=None):
         return f"✗ HTTP Error: {e}"
 
 
-def download(url, path, chunk_size=8192, timeout=30, max_bytes=_MAX_DOWNLOAD_BYTES):
-    err = _validate_url(url)
+def _name_from_url(url: str) -> str:
+    name = os.path.basename(urlparse(url).path.rstrip("/"))
+    return name or "download"
+
+
+def download(url, path, chunk_size=65536, timeout=30, max_bytes=_MAX_DOWNLOAD_BYTES, allow_local=False):
+    """Downloads to `path` (or into it, if a folder) via a .part file, replacing only when complete."""
+    err = check_scheme(url) or (None if allow_local else _validate_url(url))
     if err is not None:
         return err
 
     path = Path(path).resolve()
+    if path.is_dir():
+        path = path / _name_from_url(url)
     path.parent.mkdir(parents=True, exist_ok=True)
+    part = path.with_name(path.name + ".part")
+
+    def _drop_part():
+        try:
+            os.remove(str(part))
+        except OSError:
+            pass
 
     req = urllib.request.Request(url, headers={"User-Agent": "Proxima-Agent/2.0"})
     try:
-        opener = _build_opener()
+        opener = make_opener(allow_local)
         with opener.open(req, timeout=timeout) as resp:
+            expected = resp.headers.get("Content-Length")
+            try:
+                expected = int(expected) if expected is not None else None
+            except ValueError:
+                expected = None
+            if expected is not None and expected > max_bytes:
+                return f"✗ Download failed: the file is {expected:,} bytes, more than the {max_bytes:,} byte limit"
             total = 0
-            with open(str(path), "wb") as out:
+            with open(str(part), "wb") as out:
                 while True:
                     chunk = resp.read(chunk_size)
                     if not chunk:
@@ -211,16 +288,18 @@ def download(url, path, chunk_size=8192, timeout=30, max_bytes=_MAX_DOWNLOAD_BYT
                     total += len(chunk)
                     if total > max_bytes:
                         out.close()
-                        try:
-                            os.remove(str(path))
-                        except OSError:
-                            pass
+                        _drop_part()
                         return (
                             f"✗ Download failed: exceeded max size "
                             f"({max_bytes:,} bytes)"
                         )
                     out.write(chunk)
-        size = os.path.getsize(str(path))
-        return f"✓ Downloaded: {path} ({size:,} bytes)"
+        if expected is not None and total < expected:
+            _drop_part()
+            return (f"✗ Download failed: the connection ended after {total:,} of {expected:,} bytes. "
+                    "Nothing was saved; try again.")
+        os.replace(str(part), str(path))
+        return f"✓ Downloaded: {path} ({total:,} bytes)"
     except Exception as e:
+        _drop_part()
         return f"✗ Download failed: {e}"

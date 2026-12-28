@@ -26,8 +26,10 @@
 
     var _activeController = null;
     var _activeReader = null;
+    var _cancelRequested = false;
 
     function abortActive() {
+        if (_activeController || _activeReader) _cancelRequested = true;
         if (_activeController) {
             try { _activeController.abort(); } catch (e) { }
             _activeController = null;
@@ -916,12 +918,14 @@
         var idleTimeout = null;
         var stalled = false;
         var sawAnswer = false;
+        var sawEnd = false;
+        var answerIdleMs = isReasoningEngine ? 60000 : 30000;
 
         var resetIdle = function (customMs) {
             if (idleTimeout) clearTimeout(idleTimeout);
-            // Streaming idle timeout: 3.5s after reply starts, or engine initial limit
+            // Streaming idle timeout: answerIdleMs after reply starts, or engine initial limit
             var initialMs = _isRetry ? 25000 : (isReasoningEngine ? 30000 : 20000);
-            var ms = customMs || (sawAnswer ? 3500 : initialMs);
+            var ms = customMs || (sawAnswer ? answerIdleMs : initialMs);
             idleTimeout = setTimeout(function () {
                 stalled = true;
                 try { reader.cancel(); } catch (e) { }
@@ -964,6 +968,7 @@
 
                 // End-of-stream terminal envelope: [["e", ...]]
                 if (chunkStr.indexOf('["e",') !== -1 || rawText.indexOf('["e",') !== -1) {
+                    sawEnd = true;
                     try { reader.cancel(); } catch (e) { }
                     break;
                 }
@@ -980,11 +985,20 @@
                 if (_updates.length > 50) _updates.shift();
             }
 
+            if (_cancelRequested) {
+                throw new Error('Request cancelled by user');
+            }
             if (stalled && !sawAnswer && !window.__proximaGeminiStream.response) {
                 var waitSec = _isRetry ? 25 : (isReasoningEngine ? 30 : 20);
                 window.__proximaGeminiStream.status = 'error';
                 window.__proximaGeminiStream.error = 'Gemini stream stalled: no data received for ' + waitSec + 's';
                 throw new Error('Gemini stream stalled: no data received for ' + waitSec + 's');
+            }
+            if (stalled && !sawEnd) {
+                var cutMsg = 'Gemini stopped before finishing the answer (no data for ' + Math.round(answerIdleMs / 1000) + 's)';
+                window.__proximaGeminiStream.status = 'error';
+                window.__proximaGeminiStream.error = cutMsg;
+                throw new Error(cutMsg);
             }
 
             window.__proximaGeminiStream.status = 'done';
@@ -1002,6 +1016,7 @@
 
     async function send(message, engine, attachments, sessionId, _isRetry, options) {
         abortActive();
+        _cancelRequested = false;
         if (typeof engine === 'object' && engine !== null) {
             options = engine;
             engine = options.model || options.engine || 'auto';
@@ -1325,7 +1340,9 @@
             // Fallback Policy: Auto mode fallback on failure, or resilient recovery on code 37 / stream abort
             var isCode37 = err.message.indexOf('code 37') !== -1;
             var isStreamAbort = err.message.indexOf('aborted by Google server') !== -1;
-            var canFallback = !_isRetry && (isAuto || isCode37 || isStreamAbort);
+            // An HTTP error status means Google refused the send; other failures may already be posted.
+            var isRefused = /Gemini API error \(\d{3}\)/.test(err.message);
+            var canFallback = !_isRetry && (isCode37 || isStreamAbort || (isAuto && isRefused));
             if (canFallback) {
                 console.warn('[Proxima API] Gemini route failed (' + err.message + '). Bounded fallback...');
                 window.__proximaGeminiStream = { response: '', status: 'streaming', updates: [] };
@@ -1372,8 +1389,9 @@
     }
 
     function newConversation(sessionId, engineKey) {
-        abortActive();
-        var sessionsToDelete = sessionId ? [sessionId] : ['default', 'mcp-session', _currentSessionId].filter(Boolean);
+        var sessionsToDelete = sessionId ? [sessionId] : ['default', 'mcp-session'];
+        var ownsCurrent = !_currentSessionId || sessionsToDelete.indexOf(_currentSessionId) !== -1;
+        if (ownsCurrent) abortActive();
         for (var s = 0; s < sessionsToDelete.length; s++) {
             var sId = sessionsToDelete[s];
             var prefix = sId + '::';
@@ -1387,18 +1405,20 @@
             }
             delete _sessions[sId];
         }
-        _currentSessionId = null;
-        _conversationId = '';
-        _responseId = '';
-        _choiceId = '';
-        _contextToken = '';
-        _turnIndex = 0;
-        _sessionUuid = generateUuid().toUpperCase();
+        if (ownsCurrent) {
+            _currentSessionId = null;
+            _conversationId = '';
+            _responseId = '';
+            _choiceId = '';
+            _contextToken = '';
+            _turnIndex = 0;
+            _sessionUuid = generateUuid().toUpperCase();
+        }
         try {
             localStorage.setItem('proxima_sessions', JSON.stringify(_sessions));
         } catch (e) { }
         try {
-            if (window.history && window.history.replaceState) {
+            if (ownsCurrent && window.history && window.history.replaceState) {
                 window.history.replaceState(null, '', '/app');
             }
         } catch (historyErr) {

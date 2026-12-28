@@ -14,6 +14,32 @@
             box-sizing: border-box;
         }
 
+        ::-webkit-scrollbar {
+            width: 8px;
+            height: 8px;
+        }
+
+        ::-webkit-scrollbar-track,
+        ::-webkit-scrollbar-corner {
+            background: transparent;
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: rgba(255, 255, 255, 0.12);
+            border-radius: 8px;
+            border: 2px solid transparent;
+            background-clip: padding-box;
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background: rgba(255, 255, 255, 0.24);
+            background-clip: padding-box;
+        }
+
+        ::-webkit-scrollbar-button {
+            display: none;
+        }
+
         body {
             font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
             background: linear-gradient(135deg, #0a0a1a 0%, #1a1a3e 50%, #0a0a1a 100%);
@@ -716,6 +742,54 @@
             line-height: 1.4;
         }
 
+        .ws-controls {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            flex-shrink: 0;
+            margin-left: 16px;
+        }
+
+        .ws-chip {
+            min-width: 96px;
+            text-align: center;
+            padding: 6px 12px;
+            border-radius: 8px;
+            background: rgba(0, 0, 0, 0.3);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-bottom-width: 2px;
+            color: #e5e7eb;
+            font-size: 0.82rem;
+            font-weight: 600;
+            white-space: nowrap;
+        }
+
+        .ws-chip.empty {
+            color: #6b7280;
+            font-weight: 500;
+        }
+
+        .ws-chip.inactive {
+            color: #fde68a;
+            border-color: rgba(245, 158, 11, 0.35);
+        }
+
+        .ws-chip.recording {
+            color: #bfdbfe;
+            border-color: rgba(59, 130, 246, 0.6);
+            animation: ws-pulse 1.4s ease-in-out infinite;
+        }
+
+        @keyframes ws-pulse {
+            50% {
+                box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22);
+            }
+        }
+
+        #ws-message {
+            margin: 8px 0 0 0;
+        }
+
         .config-box {
             background: linear-gradient(180deg, #0d0d1a 0%, #0a0a15 100%);
             border-radius: 14px;
@@ -1288,6 +1362,7 @@
             background: #fff;
         }
     </style>
+    <link rel="stylesheet" href="remote-agent.css">
 </head>
 
 <body>
@@ -1505,6 +1580,32 @@
                                 <div class="arch-value" id="dash-active-count">0 / 4</div>
                             </div>
                         </div>
+                    </div>
+
+                    <div class="feature-toggle-row"
+                        style="background: rgba(255,255,255,0.01); border: 1px solid rgba(255,255,255,0.04); border-radius: 10px; margin: 0 0 12px 0; box-shadow: none;">
+                        <div class="feature-info">
+                            <div class="feature-name">Let coding tools read your files</div>
+                            <div class="feature-desc">When a coding tool asks about a file or folder, Proxima reads it and sends it to the AI with the question. Turn this off to block that.</div>
+                        </div>
+                        <div class="toggle-switch active" id="file-ref-toggle" onclick="toggleFileReference(this)"></div>
+                    </div>
+
+                    <div id="ws-section" style="margin: 0 0 24px 0;">
+                        <div class="feature-toggle-row" id="ws-row"
+                            style="background: rgba(255,255,255,0.01); border: 1px solid rgba(255,255,255,0.04); border-radius: 10px; box-shadow: none;">
+                            <div class="feature-info">
+                                <div class="feature-name">Shortcut to hide and show Proxima</div>
+                                <div class="feature-desc">Press your shortcut anywhere on this computer to hide Proxima completely, and press it again to bring it back. Proxima keeps working while it is hidden.</div>
+                            </div>
+                            <div class="ws-controls">
+                                <span class="ws-chip empty" id="ws-chip">Not set</span>
+                                <button class="ra-btn" id="ws-set" onclick="windowShortcutUI.record()">Set shortcut</button>
+                                <button class="ra-btn ra-btn-danger" id="ws-remove" onclick="windowShortcutUI.remove()" hidden>Remove</button>
+                                <button class="ra-btn" id="ws-cancel" onclick="windowShortcutUI.cancel()" hidden>Cancel</button>
+                            </div>
+                        </div>
+                        <div id="ws-message" class="ra-message" hidden></div>
                     </div>
 
                     <div class="settings-section"
@@ -1814,85 +1915,66 @@
 
                 <!-- Proxima Agent Sub-panel -->
                 <div class="settings-sub-panel" id="subpanel-agent">
-                    <div
-                        style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 20px;">
-                        <h2 class="settings-title"
-                            style="margin: 0; font-size: 1.25rem; font-weight: 600; color: #fff; display: flex; align-items: center; gap: 8px; border: none; padding: 0; box-shadow: none; background: transparent;">
+                    <div class="ra-header">
+                        <h2 class="settings-title ra-title">
                             <span class="section-icon"
                                 style="background: linear-gradient(135deg, #6b7280, #4b5563); padding: 4px 8px; font-size: 0.65rem;">AGENT</span>
                             Proxima Agent
                         </h2>
-                        <span class="status-badge" id="agent-status-badge"
-                            style="font-size: 0.72rem; padding: 4px 10px; border-radius: 20px; font-weight: 500;">Checking...</span>
+                        <span class="status-badge ra-badge" id="ra-badge">Off</span>
                     </div>
 
-                    <p style="color: #9ca3af; font-size: 0.85rem; line-height: 1.6; margin-bottom: 24px;">
-                        Proxima Agent is a standalone, local agent that uses Proxima as its backend.
-                        It executes Python code, reads/writes files, runs shell commands, drives browsers, and debugs
-                        codebases directly on your machine.
+                    <p class="ra-intro">
+                        Let ChatGPT, Claude, Gemini or Perplexity work on this PC: your files, code, terminal,
+                        browser and apps. Turn the agent on to get your personal link, then add the link in the AI app.
                     </p>
 
-                    <div class="arch-card"
-                        style="margin-bottom: 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px; background: rgba(255, 255, 255, 0.01); border: 1px solid rgba(255, 255, 255, 0.04);">
-                        <div>
-                            <div style="font-size: 0.95rem; font-weight: 600; color: #fff; margin-bottom: 6px;">
-                                Web-Based Control Panel</div>
-                            <div style="font-size: 0.82rem; color: #9ca3af; line-height: 1.4;">
-                                Interact with the agent, view screenshots, and monitor terminal execution visually in
-                                the browser.
+                    <div class="arch-card">
+                        <div class="feature-toggle-row ra-toggle-row">
+                            <div class="feature-info">
+                                <div class="feature-name">Agent link</div>
+                                <div class="feature-desc" id="ra-toggle-desc">Off. No AI app can reach this PC.</div>
                             </div>
+                            <div class="toggle-switch" id="ra-toggle" onclick="remoteAgentUI.toggle()"></div>
                         </div>
-                        <button onclick="agentHub.openExternal('http://localhost:8500')" class="btn-primary"
-                            style="white-space: nowrap; padding: 10px 20px; background: #ffffff; border-radius: 8px; border: none; color: #000; font-size: 0.84rem; font-weight: 700; cursor: pointer; transition: all 0.2s;"
-                            onmouseover="this.style.background='#e4e4e7'" onmouseout="this.style.background='#ffffff'">
-                            Open Web UI (Port 8500)
-                        </button>
-                    </div>
-
-                    <div class="dashboard-grid"
-                        style="grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-bottom: 24px; display: grid;">
-                        <div class="arch-card" style="padding: 16px; margin-bottom: 0;">
-                            <div
-                                style="font-size: 0.75rem; color: #777777; font-weight: 500; text-transform: uppercase; margin-bottom: 6px;">
-                                Safety Guardrails</div>
-                            <div style="font-size: 1.05rem; font-weight: 600; color: #fff; margin-bottom: 8px;">SSRF &
-                                Command Gated</div>
-                            <div style="font-size: 0.8rem; color: #9ca3af; line-height: 1.4;">
-                                All network scrapes, filesystem modifications, and subprocess commands run in a gated
-                                environment.
+                        <div id="ra-message" class="ra-message" hidden></div>
+                        <div id="ra-link-box" class="ra-link-box" hidden>
+                            <div class="ra-link-row">
+                                <input id="ra-link" class="ra-link-input" readonly>
+                                <button class="ra-btn" onclick="remoteAgentUI.copyLink()">Copy</button>
                             </div>
+                            <div class="ra-note" id="ra-link-note"></div>
                         </div>
-                        <div class="arch-card" style="padding: 16px; margin-bottom: 0;">
-                            <div
-                                style="font-size: 0.75rem; color: #777777; font-weight: 500; text-transform: uppercase; margin-bottom: 6px;">
-                                Permission Modes</div>
-                            <div style="font-size: 1.05rem; font-weight: 600; color: #fff; margin-bottom: 8px;">Smart /
-                                Auto / Suggest</div>
-                            <div style="font-size: 0.8rem; color: #9ca3af; line-height: 1.4;">
-                                Adjust delegation levels from full automation to requiring user permission on every
-                                single terminal execution.
-                            </div>
+                        <div class="ra-actions">
+                            <button class="ra-btn" id="ra-retry" onclick="remoteAgentUI.retry()" hidden>Try again</button>
+                            <button class="ra-btn" id="ra-regenerate" onclick="remoteAgentUI.regenerate()">Regenerate link</button>
+                            <button class="ra-btn ra-btn-danger" id="ra-delete" onclick="remoteAgentUI.deleteLink()">Delete link</button>
                         </div>
                     </div>
 
                     <div class="arch-card">
-                        <h3 style="margin: 0 0 12px 0; color: #fff; font-size: 0.95rem; font-weight: 600;">How to Run in
-                            CLI</h3>
-                        <p style="color: #9ca3af; font-size: 0.82rem; line-height: 1.5; margin-bottom: 12px;">
-                            To run the agent directly from a local terminal or integrate it inside your development
-                            workflows:
+                        <h3 class="ra-card-title">How to add your link</h3>
+                        <div id="ra-howto"></div>
+                    </div>
+
+                    <div class="arch-card">
+                        <h3 class="ra-card-title">What the agent may do</h3>
+                        <p class="ra-note">
+                            <b>Ask</b>: you approve each action here. <b>Always allow</b>: runs without asking.
+                            <b>Block</b>: never runs. Risky actions, like deleting files, still ask first unless you
+                            allow them below.
                         </p>
-                        <div
-                            style="background: rgba(0,0,0,0.2); border: 1px solid rgba(255,255,255,0.05); border-radius: 6px; padding: 12px 16px; font-family: monospace; font-size: 0.8rem; color: #d1d5db; display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
-                            <span>cd proxima-agent && python -m venv .venv && pip install -e . && proxima-agent</span>
-                            <button
-                                onclick="agentHub.copyToClipboard('cd proxima-agent && python -m venv .venv && pip install -e . && proxima-agent'); showToast('Command copied!')"
-                                style="background: none; border: none; color: #9ca3af; cursor: pointer; font-size: 0.9rem;"
-                                title="Copy to clipboard">📋</button>
+                        <div id="ra-permissions"></div>
+                        <h4 class="ra-sub-title">Risky actions allowed without asking</h4>
+                        <div id="ra-risks"></div>
+                    </div>
+
+                    <div class="arch-card">
+                        <div class="ra-card-head">
+                            <h3 class="ra-card-title">Recent activity</h3>
+                            <button class="ra-btn ra-btn-small" onclick="remoteAgentUI.clearActivity()">Clear</button>
                         </div>
-                        <div style="font-size: 0.78rem; color: #555; line-height: 1.4;">
-                            *Note: Make sure the Python environment is set up and ready under the Diagnostics tab.
-                        </div>
+                        <div id="ra-activity" class="ra-activity"></div>
                     </div>
                 </div>
 
@@ -2209,7 +2291,7 @@ Confirm when done</pre>
 
                         <div id="diagnostics-list">
                             <div class="diag-item">
-                                <span class="diag-item-name">Python 3.10+ Environment</span>
+                                <span class="diag-item-name">Python 3.11+ Environment</span>
                                 <span class="diag-item-status" id="diag-py-status"
                                     style="color: #888;">Checking...</span>
                             </div>
@@ -2475,6 +2557,28 @@ Confirm when done</pre>
 
 
 
+    <div class="cookie-modal-overlay" id="ra-approval-overlay">
+        <div class="cookie-modal ra-approval">
+            <div class="cookie-modal-header">
+                <h2 class="cookie-modal-title ra-approval-title">Allow this action?</h2>
+                <span class="ra-queue" id="ra-approval-queue"></span>
+            </div>
+            <div class="ra-approval-cat" id="ra-approval-cat"></div>
+            <div class="ra-approval-summary" id="ra-approval-summary"></div>
+            <div id="ra-approval-risks"></div>
+            <details class="ra-approval-details" id="ra-approval-details-wrap">
+                <summary>Show details</summary>
+                <pre id="ra-approval-details"></pre>
+            </details>
+            <div class="cookie-modal-actions">
+                <button class="cookie-btn cookie-btn-cancel" onclick="remoteAgentUI.answer('deny')">Deny</button>
+                <button class="cookie-btn ra-btn-allow" onclick="remoteAgentUI.answer('allow')">Allow once</button>
+                <button class="cookie-btn ra-btn-always" onclick="remoteAgentUI.answer('always')">Always allow</button>
+            </div>
+            <div class="ra-note ra-always-note" id="ra-always-note"></div>
+        </div>
+    </div>
+
     <div class="cookie-modal-overlay" id="cookie-modal-overlay" onclick="closeCookieModalOutside(event)">
         <div class="cookie-modal">
             <div class="cookie-modal-header">
@@ -2544,7 +2648,7 @@ Confirm when done</pre>
             } else if (subTabName === 'providers') {
                 refreshProviderLatencies();
             } else if (subTabName === 'agent') {
-                updateDashboardStats();
+                if (window.remoteAgentUI) remoteAgentUI.refresh();
             }
         }
 
@@ -2596,22 +2700,6 @@ Confirm when done</pre>
 
                 // REST API Status
                 document.getElementById('dash-api-status').textContent = settings.restApiEnabled ? 'Enabled' : 'Disabled';
-
-                // Agent Status
-                const agentBadge = document.getElementById('agent-status-badge');
-                if (agentBadge) {
-                    if (settings.restApiEnabled) {
-                        agentBadge.textContent = 'Active (Port 8500)';
-                        agentBadge.style.background = 'rgba(34, 197, 94, 0.1)';
-                        agentBadge.style.color = '#22c55e';
-                        agentBadge.style.border = '1px solid rgba(34, 197, 94, 0.15)';
-                    } else {
-                        agentBadge.textContent = 'REST API Disabled';
-                        agentBadge.style.background = 'rgba(239, 68, 68, 0.1)';
-                        agentBadge.style.color = '#ef4444';
-                        agentBadge.style.border = '1px solid rgba(239, 68, 68, 0.15)';
-                    }
-                }
 
                 // CLI status
                 if (agentHub.isCliInstalled) {
@@ -2710,6 +2798,7 @@ Confirm when done</pre>
             updateUI();
             loadMcpConfig();
             loadRestApiState();
+            loadFileReferenceState();
 
             if (agentHub.onActiveProvider) {
                 agentHub.onActiveProvider((provider) => {
@@ -2720,10 +2809,7 @@ Confirm when done</pre>
 
             if (agentHub.onProviderNavigated) {
                 agentHub.onProviderNavigated(({ provider, url }) => {
-                    if (provider === currentTab) {
-                        const urlBar = document.getElementById('browser-url');
-                        if (urlBar) urlBar.textContent = url.length > 60 ? url.substring(0, 60) + '...' : url;
-                    }
+                    if (provider === currentTab) showBrowserUrl(url);
 
                     // Auto-update provider login dot when provider finishes navigation
                     setTimeout(() => updateProviderStatus(provider), 1000);
@@ -2817,7 +2903,7 @@ Confirm when done</pre>
                 return;
             }
             if (py.status === 'missing-python') {
-                text.innerHTML = '⚠️  Python 3.10+ is required for the AI agent. Install it from python.org, then click Retry.';
+                text.innerHTML = '⚠️  Python 3.11+ is required for the AI agent. Install it from python.org, then click Retry.';
                 action.textContent = 'Retry setup';
                 action.style.display = 'inline-block';
                 banner.style.display = 'block';
@@ -2903,6 +2989,13 @@ Confirm when done</pre>
             });
         }
 
+        function showBrowserUrl(url) {
+            const urlBar = document.getElementById('browser-url');
+            if (!urlBar) return;
+            const text = typeof url === 'string' ? url : '';
+            urlBar.textContent = text.length > 60 ? text.substring(0, 60) + '...' : text;
+        }
+
         async function switchTab(tabName) {
             const clearCacheBtn = document.getElementById('header-clear-cache-btn');
             if (tabName === 'settings') {
@@ -2933,8 +3026,9 @@ Confirm when done</pre>
             document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
             document.querySelector(`.tab[data-provider="${tabName}"]`).classList.add('active');
 
-            await agentHub.showProvider(tabName);
+            const shown = await agentHub.showProvider(tabName);
             currentTab = tabName;
+            showBrowserUrl(shown && shown.url);
 
             updateProviderStatus(tabName);
             setTimeout(() => {
@@ -3011,6 +3105,22 @@ Confirm when done</pre>
 
             await agentHub.saveSettings(settings);
             await agentHub.setRestApiEnabled(settings.restApiEnabled);
+        }
+
+        async function toggleFileReference(element) {
+            const enabled = !element.classList.contains('active');
+            const res = await agentHub.setFileReferenceEnabled(enabled);
+            if (!res || !res.success) return;
+            element.classList.toggle('active', enabled);
+            if (settings) settings.fileReferenceEnabled = enabled;
+            showToast(enabled ? 'Coding tools can read your files' : 'Coding tools can no longer read your files');
+        }
+
+        async function loadFileReferenceState() {
+            const toggle = document.getElementById('file-ref-toggle');
+            if (!toggle || !window.agentHub || !agentHub.getFileReferenceEnabled) return;
+            const res = await agentHub.getFileReferenceEnabled();
+            toggle.classList.toggle('active', !res || res.enabled !== false);
         }
 
         function loadRestApiState() {
@@ -3344,7 +3454,8 @@ Confirm when done</pre>
             document.getElementById('cookie-modal-overlay').classList.remove('active');
 
             if (cookieModalProvider) {
-                await agentHub.showProvider(cookieModalProvider);
+                const shown = await agentHub.showProvider(cookieModalProvider);
+                if (cookieModalProvider === currentTab) showBrowserUrl(shown && shown.url);
             }
         }
 
@@ -3640,7 +3751,11 @@ Confirm when done</pre>
             status.textContent = '⏳ Saving...'; status.style.color = '#f59e0b';
             try {
                 const result = await agentHub.byokSaveKey(byokFormProvider, key);
-                if (result.success) {
+                if (result.success && result.warning) {
+                    status.textContent = '⚠️ Saved, but ' + result.warning.charAt(0).toLowerCase() + result.warning.slice(1); status.style.color = '#f59e0b';
+                    await byokRefreshAll();
+                    byokFetchAndShowModels(byokFormProvider, key);
+                } else if (result.success) {
                     status.textContent = '✅ Saved! Select a model below or keep Auto.'; status.style.color = '#22c55e';
                     await byokRefreshAll();
                     byokFetchAndShowModels(byokFormProvider, key);
@@ -4103,6 +4218,8 @@ Confirm when done</pre>
             }
         }
     </script>
+    <script src="remote-agent-ui.js"></script>
+    <script src="window-shortcut-ui.js"></script>
 </body>
 
 </html>

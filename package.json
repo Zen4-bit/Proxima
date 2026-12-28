@@ -1,9 +1,10 @@
 {
     "name": "proxima",
-    "version": "5.5.0",
+    "version": "6.0.0",
     "description": "Proxima - Local MCP Server (requires localhost network access for AI coding tools)",
     "license": "SEE LICENSE IN LICENSE",
     "author": "Zen4-bit",
+    "homepage": "https://github.com/Zen4-bit/Proxima",
     "keywords": [
         "mcp",
         "ai",
@@ -47,13 +48,15 @@
         "start": "electron .",
         "mcp": "node src/mcp/index.js",
         "cli": "node cli/proxima-cli.cjs",
-        "prebuild": "node scripts/build-wheel.cjs",
-        "build": "electron-builder --win --x64",
-        "build:win": "electron-builder --win --x64",
-        "build:mac": "electron-builder --mac --x64 --arm64",
-        "build:linux": "electron-builder --linux --x64",
-        "build:all": "electron-builder -mwl",
-        "build:installer": "electron-builder --win --x64 -c.win.target=nsis",
+        "build:wheel": "node scripts/build-wheel.cjs",
+        "build": "node scripts/build-wheel.cjs && electron-builder --win --x64",
+        "build:win": "node scripts/build-wheel.cjs && electron-builder --win --x64",
+        "build:mac": "node scripts/build-wheel.cjs && electron-builder --mac --x64 --arm64",
+        "build:linux": "node scripts/build-wheel.cjs && electron-builder --linux --x64",
+        "build:all": "node scripts/build-wheel.cjs && electron-builder -mwl",
+        "preversion": "node scripts/sync-version.mjs --preflight",
+        "version": "node scripts/sync-version.mjs",
+        "build:installer": "node scripts/build-wheel.cjs && electron-builder --win --x64 -c.win.target=nsis",
         "test": "node --experimental-vm-modules --test tests/**/*.test.js"
     },
     "build": {
@@ -89,10 +92,6 @@
             "!**/*.log"
         ],
         "extraResources": [
-            {
-                "from": "src/prompts",
-                "to": "src/prompts"
-            },
             {
                 "from": "proxima-agent",
                 "to": "proxima-agent",
@@ -205,12 +204,10 @@
         }
     },
     "dependencies": {
-        "@modelcontextprotocol/sdk": "^1.25.3",
-        "better-sqlite3": "^12.10.0",
-        "electron-updater": "^6.8.9",
-        "onnxruntime-node": "^1.26.0",
-        "ws": "^8.20.0",
-        "zod": "^4.3.6"
+        "@modelcontextprotocol/sdk": "^1.32.3",
+        "electron-updater": "^6.8.11",
+        "ws": "^8.23.4",
+        "zod": "^4.6.7"
     },
     "devDependencies": {
         "acorn": "^8.16.0",
@@ -219,5 +216,11 @@
         "electron": "^33.4.11",
         "electron-builder": "^25.1.8",
         "http-server": "^14.1.1"
+    },
+    "overrides": {
+        "@hono/node-server": "~2.1.13",
+        "electron-updater": {
+            "semver": "^7.8.6"
+        }
     }
 }

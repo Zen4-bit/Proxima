@@ -7,7 +7,7 @@ prompt formatting, clear, and the extract_and_save flow (incl. disabled config).
 import os
 import tempfile
 import unittest
-from unittest.mock import patch, MagicMock
+from unittest.mock import patch
 
 from proxima_agent.recall import insights as insights_mod
 from proxima_agent.recall.insights import InsightStore
@@ -62,19 +62,6 @@ class TestSaveAndRetrieve(InsightsBase):
 
 
 class TestTranscriptAndFormat(InsightsBase):
-    def test_build_transcript_skips_tool_and_system(self):
-        msgs = [
-            {"role": "system", "content": "sys"},
-            {"role": "user", "content": "hi"},
-            {"role": "tool", "content": "toolout"},
-            {"role": "assistant", "content": "hello"},
-        ]
-        t = self.store._build_transcript(msgs)
-        self.assertIn("user: hi", t)
-        self.assertIn("assistant: hello", t)
-        self.assertNotIn("sys", t)
-        self.assertNotIn("toolout", t)
-
     def test_format_for_prompt_groups_by_category(self):
         block = self.store._format_for_prompt([
             {"category": "workspace", "key": "lang", "value": "Py"},
@@ -84,46 +71,29 @@ class TestTranscriptAndFormat(InsightsBase):
         self.assertIn("lang", block)
 
 
-class TestExtractAndSave(InsightsBase):
-    def _client_returning(self, content):
-        client = MagicMock()
-        client.chat.completions.create.return_value = MagicMock(
-            choices=[MagicMock(message=MagicMock(content=content))]
-        )
-        return client
+class TestSaveAndForget(InsightsBase):
+    def test_save_creates_then_updates_by_key(self):
+        self.assertTrue(self.store.save("user_pref", "editor", "vim"))
+        self.assertTrue(self.store.save("user_pref", "editor", "vscode"))
+        rows = self.store.list_all()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["value"], "vscode")
+        self.assertEqual(rows[0]["hits"], 2)
 
-    def test_disabled_config_saves_nothing(self):
-        client = self._client_returning("[]")
-        n = self.store.extract_and_save(
-            [{"role": "user", "content": "x" * 100}], "s1", client, {"insights_enabled": False})
-        self.assertEqual(n, 0)
-        client.chat.completions.create.assert_not_called()
+    def test_forget_removes_only_that_key(self):
+        self.store.save("user_pref", "editor", "vim")
+        self.store.save("workspace", "db", "postgres")
+        self.assertEqual(self.store.forget("editor"), 1)
+        self.assertEqual([r["key"] for r in self.store.list_all()], ["db"])
 
-    def test_extracts_and_saves_valid_json_facts(self):
-        facts_json = '[{"category":"workspace","key":"stack","value":"Node.js"}]'
-        client = self._client_returning(facts_json)
-        transcript = "user: we use Node.js on the backend\nassistant: noted"
-        msgs = [{"role": "user", "content": "we use Node.js on the backend for the api layer here"},
-                {"role": "assistant", "content": "noted, Node.js backend"}]
-        n = self.store.extract_and_save(msgs, "s1", client, {"insights_enabled": True, "model": "auto"})
-        self.assertEqual(n, 1)
-        self.assertTrue(any(r["value"] == "Node.js" for r in self.store.list_all()))
+    def test_forget_respects_category(self):
+        self.store.save("user_pref", "name", "A")
+        self.store.save("workspace", "name", "B")
+        self.assertEqual(self.store.forget("name", "workspace"), 1)
+        self.assertEqual([r["value"] for r in self.store.list_all()], ["A"])
 
-    def test_fenced_json_is_parsed(self):
-        fenced = "```json\n[{\"category\":\"user_pref\",\"key\":\"lang\",\"value\":\"Hinglish\"}]\n```"
-        client = self._client_returning(fenced)
-        msgs = [{"role": "user", "content": "please reply in hinglish from now on always"},
-                {"role": "assistant", "content": "sure, hinglish it is"}]
-        n = self.store.extract_and_save(msgs, "s1", client, {"insights_enabled": True})
-        self.assertEqual(n, 1)
-
-    def test_invalid_json_yields_zero(self):
-        client = self._client_returning("not json at all")
-        msgs = [{"role": "user", "content": "some conversation text that is long enough to pass"},
-                {"role": "assistant", "content": "a reply here that adds more characters"}]
-        n = self.store.extract_and_save(msgs, "s1", client, {"insights_enabled": True})
-        self.assertEqual(n, 0)
-
+    def test_forget_unknown_key_returns_zero(self):
+        self.assertEqual(self.store.forget("missing"), 0)
 
 if __name__ == "__main__":
     unittest.main()

@@ -9,6 +9,7 @@ export function register(server, deps) {
         smartChat, buildMessageWithFiles, getEnabledProviders,
         allProviders, initAgenticExecutor, ipcClient, getAvailableModelsList,
     } = deps;
+    const fileReadingBlocked = deps.fileReadingBlocked || (() => null);
 
 
     const CHAT = Object.freeze({
@@ -79,6 +80,8 @@ export function register(server, deps) {
     }, async ({ message, model, files }) => {
         const disabled = checkDisabled('chatgpt');
         if (disabled) return disabled;
+        const blocked = fileReadingBlocked(files);
+        if (blocked) return blocked;
         try {
             const { textFiles, uploadFilePath } = getFilesSetup(files);
             const fullMessage = buildMessageWithFiles(message, textFiles);
@@ -102,6 +105,8 @@ export function register(server, deps) {
     }, async ({ message, model, files }) => {
         const disabled = checkDisabled('claude');
         if (disabled) return disabled;
+        const blocked = fileReadingBlocked(files);
+        if (blocked) return blocked;
         try {
             const { textFiles, uploadFilePath } = getFilesSetup(files);
             const fullMessage = buildMessageWithFiles(message, textFiles);
@@ -126,6 +131,8 @@ export function register(server, deps) {
     }, async ({ message, model, thinking_level, files }) => {
         const disabled = checkDisabled('gemini');
         if (disabled) return disabled;
+        const blocked = fileReadingBlocked(files);
+        if (blocked) return blocked;
         try {
             const { textFiles, uploadFilePath } = getFilesSetup(files);
             const fullMessage = buildMessageWithFiles(message, textFiles);
@@ -150,6 +157,8 @@ export function register(server, deps) {
     }, async ({ message, model, files }) => {
         const disabled = checkDisabled('perplexity');
         if (disabled) return disabled;
+        const blocked = fileReadingBlocked(files);
+        if (blocked) return blocked;
         try {
             const { textFiles, uploadFilePath } = getFilesSetup(files);
             const fullMessage = buildMessageWithFiles(message, textFiles);
@@ -177,6 +186,8 @@ export function register(server, deps) {
         const providerName = provider.toLowerCase().trim();
         const disabled = checkDisabled(providerName);
         if (disabled) return disabled;
+        const blocked = fileReadingBlocked(files);
+        if (blocked) return blocked;
         try {
             const { textFiles, uploadFilePath } = getFilesSetup(files);
             const fullMessage = buildMessageWithFiles(message, textFiles);
@@ -201,6 +212,8 @@ export function register(server, deps) {
         },
         annotations: CHAT,
     }, async ({ message, providers: requestedProviders, files }) => {
+        const blocked = fileReadingBlocked(files);
+        if (blocked) return blocked;
         try {
             const enabled = getEnabledProviders();
             const fullMessage = buildMessageWithFiles(message, files);
@@ -255,19 +268,22 @@ export function register(server, deps) {
 
     server.registerTool('smart_query', {
         title: 'Smart Query (auto-route)',
-        description: 'Best general entry point: auto-routes to the best provider and can verify/cross-check. Modes: auto (fast single AI), verify (primary + cross-model check), consensus (all vote), collaborate (role-based teamwork).',
+        description: 'Best general entry point: auto-routes to the best provider and can cross-check. Modes: auto (fast single AI), verify (a second AI scores and checks the answer), consensus (asks up to 3 AIs and returns the answer that covers the question best), collaborate (role-based teamwork).',
         inputSchema: {
             message: z.string().describe('Message to send - auto-routes to best provider'),
             preferredProvider: z.string().optional().describe('Preferred provider (optional - auto-selects if not set)'),
             files: z.array(z.string()).optional().describe('Optional: Array of file paths to include as context'),
-            mode: z.enum(['auto', 'verify', 'consensus', 'collaborate']).optional().describe('Execution mode: auto (default, fast single AI), verify (primary + verifier), consensus (all AIs vote), collaborate (role-based teamwork)'),
+            mode: z.enum(['auto', 'verify', 'consensus', 'collaborate']).optional().describe('Execution mode: auto (default, fast single AI), verify (a second AI checks the answer), consensus (up to 3 AIs answer, the best-matching answer is returned), collaborate (role-based teamwork)'),
         },
         annotations: CHAT,
     }, async ({ message, preferredProvider, files, mode }) => {
+        const blocked = fileReadingBlocked(files);
+        if (blocked) return blocked;
         try {
             const executor = initAgenticExecutor();
             const options = {
-                files, preferredProvider,
+                files,
+                preferredProvider: preferredProvider ? String(preferredProvider).toLowerCase().trim() : undefined,
                 forceConsensus: mode === 'consensus',
                 forceCollaborate: mode === 'collaborate',
                 forceVerify: mode === 'verify',
@@ -277,11 +293,10 @@ export function register(server, deps) {
             if (result.error) return toolError(new Error(result.error));
 
             const providers = (result.providersUsed || [result.primaryProvider]).join(', ');
-            const score = result.evaluation ? `${result.evaluation.score}/10` : 'N/A';
             const strategy = result.plan?.strategy || 'direct';
             const durationSec = result.duration ? `${(result.duration / 1000).toFixed(1)}s` : 'N/A';
 
-            const output = `${result.response}\n\n---\n[Proxima v7.0] strategy: ${strategy} | providers: ${providers} | quality: ${score} | time: ${durationSec}`;
+            const output = `${result.response}\n\n---\n[Proxima] strategy: ${strategy} | providers: ${providers} | time: ${durationSec}`;
             return toolResponse(output);
         } catch (err) {
             return toolError(err);

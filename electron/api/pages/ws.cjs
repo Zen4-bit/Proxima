@@ -3,8 +3,7 @@
 // Renders the HTML page documenting the /ws real-time API (actions, message
 // format, client examples) and embeds the shared in-page chat widget.
 const REST_PORT = parseInt(process.env.PROXIMA_REST_PORT) || 3210;
-const VERSION = '5.5.0';
-const { getChatHTML, getChatJS } = require('./widget.cjs');
+const { getChatHTML, getChatJS, VERSION } = require('./widget.cjs');
 
 function getWSDocsPage() {
     return `<!DOCTYPE html>

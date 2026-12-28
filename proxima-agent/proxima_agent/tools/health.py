@@ -46,10 +46,12 @@ def _check_browser() -> dict:
 
 def _check_desktop() -> dict:
     """Checks if desktop automation is available."""
+    # find_spec only: importing pywinauto starts UI Automation (COM) on this thread.
     try:
-        import pywinauto
-        return {"status": "ready", "backend": "pywinauto"}
-    except ImportError:
+        import importlib.util
+        if importlib.util.find_spec("pywinauto") is not None:
+            return {"status": "ready", "backend": "pywinauto"}
+    except (ImportError, ValueError):
         pass
     import platform
     os_name = platform.system()
@@ -85,7 +87,7 @@ def _probe_windows_ocr() -> bool:
         )
         result = subprocess.run(
             ["powershell", "-NoProfile", "-Command", script],
-            capture_output=True, text=True, timeout=8,
+            capture_output=True, text=True, errors="replace", timeout=8,
         )
         return "ok" in (result.stdout or "")
     except Exception:
@@ -99,7 +101,7 @@ def _check_git() -> dict:
     try:
         result = subprocess.run(
             ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True, text=True, errors="replace", timeout=5,
         )
         if result.returncode == 0:
             branch = result.stdout.strip()
@@ -153,9 +155,6 @@ _CHECKS = {
     "search": _check_files,
     "code": _check_files,
     "utils": _check_files,
-    "attach": _check_files,
-    "tool_docs": _check_files,
-    "brain": _check_files,
 }
 
 

@@ -11,7 +11,7 @@ Proxima has **two independent suites**:
 | JavaScript | Node.js (ESM) | `node --test` | `tests/` |
 | Python | CPython 3.12 | `unittest` | `proxima-agent/tests/` |
 
-At the time of writing: **JS 623 tests / Python 423 tests — all green.**
+At the time of writing: **JS 806 tests / Python 433 tests — all green.**
 
 ---
 
@@ -44,7 +44,7 @@ node --test tests/utils/paths.test.js
 Run several files:
 
 ```bash
-node --test tests/agentic/smart-router.test.js tests/agentic/handoff.test.js
+node --test tests/agentic/smart-router.test.js tests/agentic/workflow-engine.test.js
 ```
 
 > Note: this Node version does not accept a bare directory argument
@@ -108,7 +108,7 @@ naming convention.
 src/utils/paths.js            → tests/utils/paths.test.js
 electron/api/routes.cjs       → tests/electron/api/routes.test.js
 proxima_agent/config.py       → proxima-agent/tests/test_config.py
-proxima_agent/recall/vault.py → proxima-agent/tests/test_recall_vault.py
+proxima_agent/recall/lessons.py → proxima-agent/tests/test_recall_lessons.py
 
 Integration Test Suites (Cross-Component Protocols):
 tests/integration/chatgpt-dynamic-models.test.js     → ChatGPT discovery, filtering & quota fallback
@@ -188,12 +188,12 @@ building blocks instead. These are integration/E2E concerns.
 | Module | Reason | What IS covered |
 |--------|--------|-----------------|
 | `tools/computer/*`, `tools/desktop/*` | OS UI-automation wrappers (pywinauto / AT-SPI / Accessibility) | — |
-| `tools/browser_cdp.py` | Live Chrome DevTools connection | Passive `state.py` probe path tested with CDP mocked |
+| `tools/browser_cdp.py` | Live Chrome DevTools connection | Passive `state_probe.py` path tested with CDP mocked |
 | `tools/ocr.py` | Native OCR engine / language packs | — |
-| `tools/execute.py`, `agent.py` | Executes real code / full agent loop | `gate.py`, `error_classifier`, `retry_utils` tested |
-| `web/server.py` | FastAPI server | — |
-| `multi_agent/subagent.run_subagent` | Real `openai` client + real `execute_code` | Its helpers (prompt build, code extract, trim) tested |
-| `recall/vault` indexer & `repo_intel.RepositoryIndex` | Background threads + SQLite index + Node acorn subprocess | Pure parsing (`parse_python_file`, `PyVisitor`, lineage rules) tested |
+| `tools/execute.py` | Executes real code in a worker process | — |
+| `mcp_server/link/upnp.discover`, `link/acme` network calls, real `cloudflared` / localhost.run | Real router (SSDP/SOAP), certificate authority and tunnel services | SOAP parsing, lease fallback, JWS/thumbprint, error mapping, challenge responders, tunnel output parsing, tunnel process start / health / close (scripted program), fallback chain, download checksum, TLS forwarder and manager state tested with network patched |
+| `mcp_server/serve.main` | Starts uvicorn and the link | `SecretGate` and the control channel tested |
+| `repo_intel.RepositoryIndex` | Background threads + SQLite index + Node acorn subprocess | Pure parsing (`parse_python_file`, `PyVisitor`, lineage rules) tested |
 
 If you make one of these unit-testable by extracting pure logic, please add
 tests for the extracted part and update this table.

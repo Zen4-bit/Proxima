@@ -3,7 +3,17 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { SmartRouter, PROVIDER_PROFILES } from '../../src/agentic/smart-router.js';
+import { SmartRouter, PROVIDER_PROFILES, mentionsRecentYear } from '../../src/agentic/smart-router.js';
+
+test('a recent year counts as a fresh-information question in any year', () => {
+    const now = new Date('2031-03-01');
+    assert.equal(mentionsRecentYear('who won the cup in 2031', now), true);
+    assert.equal(mentionsRecentYear('plans for 2032', now), true);
+    assert.equal(mentionsRecentYear('results of 2030', now), true);
+    assert.equal(mentionsRecentYear('history of 1999 and 2010', now), false);
+    const r = new SmartRouter();
+    assert.ok(r.classifyTask(`best phones of ${new Date().getFullYear() + 1}`).includes('web-search'));
+});
 
 test('classifyTask detects security tasks', () => {
     const r = new SmartRouter();

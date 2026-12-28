@@ -18,15 +18,7 @@ const KNOWN_PROVIDERS = Object.freeze([
 const VALID_PROVIDERS = KNOWN_PROVIDERS;
 
 function _getStoragePath() {
-    try {
-        const { app } = require('electron');
-        return path.join(app.getPath('userData'), 'byok.json');
-    } catch {
-        return path.join(
-            process.env.APPDATA || path.join(require('os').homedir(), '.config'),
-            'proxima', 'byok.json',
-        );
-    }
+    return path.join(require('../../../src/utils/user-data.cjs').getAppUserDataDir(), 'byok.json');
 }
 
 function _isEncryptionAvailable() {
@@ -38,12 +30,15 @@ function _isEncryptionAvailable() {
     }
 }
 
+const PLAIN_KEY_WARNING = 'This computer has no OS key encryption available, so the API key was saved without encryption. Anyone with access to this user account can read it.';
+
 function _encrypt(plain) {
     if (_isEncryptionAvailable()) {
         const { safeStorage } = require('electron');
         const cipher = safeStorage.encryptString(plain);
         return { enc: ENC_VERSION, data: cipher.toString('base64') };
     }
+    console.warn(`[BYOK] ${PLAIN_KEY_WARNING}`);
     return { plain };
 }
 
@@ -154,8 +149,9 @@ function saveKey(provider, plainKey, options = {}) {
 
     const store = _readStore();
     const existing = store[provider] || {};
+    const envelope = _encrypt(plainKey.trim());
     store[provider] = {
-        key: _encrypt(plainKey.trim()),
+        key: envelope,
         addedAt: new Date().toISOString(),
         ...(existing.selectedModel ? { selectedModel: existing.selectedModel } : {}),
         ...(existing.models ? { models: existing.models } : {}),
@@ -165,6 +161,8 @@ function saveKey(provider, plainKey, options = {}) {
     _writeStore(store);
     const isCustom = !KNOWN_PROVIDERS.includes(provider);
     console.log(`[BYOK] Key saved for ${provider}${isCustom ? ' (custom provider)' : ''}.`);
+    const encrypted = envelope.enc === ENC_VERSION;
+    return { encrypted, warning: encrypted ? null : PLAIN_KEY_WARNING };
 }
 
 function removeKey(provider) {
@@ -216,7 +214,12 @@ function getStatus() {
     for (const provider of allProviders) {
         const entry = store[provider];
         status[provider] = entry && entry.key
-            ? { configured: true, addedAt: entry.addedAt || null, custom: !KNOWN_PROVIDERS.includes(provider) }
+            ? {
+                configured: true,
+                addedAt: entry.addedAt || null,
+                custom: !KNOWN_PROVIDERS.includes(provider),
+                encrypted: entry.key.enc === ENC_VERSION,
+            }
             : { configured: false };
     }
     return status;

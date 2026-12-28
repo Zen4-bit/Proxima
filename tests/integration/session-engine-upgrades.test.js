@@ -224,8 +224,10 @@ test('REST API: resolveModels separates global Auto from gemini:auto', () => {
     }
 });
 
-test('WebSocket Server: Normalizes latest, flash, pro, argon to gemini', () => {
-    const pickBestProvider = wsServer.pickBestProvider;
+test('Shared resolver (REST + WebSocket): Normalizes latest, flash, pro, argon to gemini', () => {
+    restApi.initRestAPI({ handleMCPRequest: () => {}, getEnabledProviders: () => ['gemini', 'claude'] });
+    const pickBestProvider = restApi.pickBestProvider;
+    assert.equal(typeof wsServer.initWebSocket, 'function');
     assert.equal(pickBestProvider('gemini'), 'gemini');
     assert.equal(pickBestProvider('gemini:latest'), 'gemini');
     assert.equal(pickBestProvider('gemini:flash'), 'gemini');
@@ -236,6 +238,11 @@ test('WebSocket Server: Normalizes latest, flash, pro, argon to gemini', () => {
     assert.equal(pickBestProvider('flash'), 'gemini');
     assert.equal(pickBestProvider('argon'), 'gemini');
     assert.equal(pickBestProvider('pro'), 'gemini');
+
+    restApi.initRestAPI({ handleMCPRequest: () => {}, getEnabledProviders: () => ['claude'] });
+    assert.equal(pickBestProvider('gemini:pro'), null);
+    assert.equal(pickBestProvider('flash'), null);
+    assert.equal(restApi.resolveModels('gemini').mode, 'error');
 });
 
 test('REST API Routes: /v1/models includes all 5 Gemini engines and legacy aliases', async () => {

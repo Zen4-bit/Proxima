@@ -1,0 +1,85 @@
+/* Proxima — Remote Agent panel and permission prompt. */
+
+.ra-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; }
+.ra-title {
+    margin: 0; font-size: 1.25rem; font-weight: 600; color: #fff; display: flex; align-items: center; gap: 8px;
+    border: none; padding: 0; box-shadow: none; background: transparent;
+}
+.ra-badge { font-size: 0.72rem; padding: 4px 10px; border-radius: 20px; font-weight: 500; background: rgba(255,255,255,0.06); color: #9ca3af; }
+.ra-badge.on { background: rgba(34,197,94,0.1); color: #22c55e; border: 1px solid rgba(34,197,94,0.15); }
+.ra-badge.busy { background: rgba(245,158,11,0.1); color: #f59e0b; border: 1px solid rgba(245,158,11,0.15); }
+.ra-badge.error { background: rgba(239,68,68,0.1); color: #ef4444; border: 1px solid rgba(239,68,68,0.15); }
+.ra-intro { color: #9ca3af; font-size: 0.85rem; line-height: 1.6; margin-bottom: 20px; }
+.ra-toggle-row { background: rgba(255,255,255,0.01); border: 1px solid rgba(255,255,255,0.04); border-radius: 10px; box-shadow: none; margin-bottom: 14px; }
+.ra-toggle-row .toggle-switch { flex-shrink: 0; }
+.ra-message { border-radius: 10px; padding: 12px 14px; font-size: 0.83rem; line-height: 1.5; margin-bottom: 14px; }
+.ra-message.info { background: rgba(59,130,246,0.08); border: 1px solid rgba(59,130,246,0.2); color: #bfdbfe; }
+.ra-message.warn { background: rgba(245,158,11,0.08); border: 1px solid rgba(245,158,11,0.2); color: #fde68a; }
+.ra-message.error { background: rgba(239,68,68,0.08); border: 1px solid rgba(239,68,68,0.2); color: #fecaca; }
+.ra-link-box { margin-bottom: 14px; }
+.ra-link-row { display: flex; gap: 8px; }
+.ra-link-input {
+    flex: 1; min-width: 0; background: rgba(0,0,0,0.3); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px;
+    padding: 10px 12px; color: #e5e7eb; font-family: 'Consolas', monospace; font-size: 0.8rem;
+}
+.ra-note { color: #8b8f99; font-size: 0.78rem; line-height: 1.5; margin-top: 8px; }
+.ra-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.ra-btn {
+    background: rgba(255,255,255,0.06); border: 1px solid rgba(255,255,255,0.1); color: #e5e7eb; border-radius: 8px;
+    padding: 8px 14px; font-size: 0.82rem; font-weight: 600; cursor: pointer; transition: background 0.2s;
+}
+.ra-btn:hover { background: rgba(255,255,255,0.12); }
+.ra-btn:disabled { opacity: 0.45; cursor: default; }
+.ra-btn-danger { color: #fca5a5; border-color: rgba(239,68,68,0.25); }
+.ra-btn-danger:hover { background: rgba(239,68,68,0.15); }
+.ra-btn-small { padding: 4px 10px; font-size: 0.75rem; }
+.ra-card-title { margin: 0 0 12px 0; color: #fff; font-size: 0.95rem; font-weight: 600; }
+.ra-card-head { display: flex; align-items: center; justify-content: space-between; }
+.ra-sub-title { margin: 20px 0 8px 0; color: #d1d5db; font-size: 0.85rem; font-weight: 600; }
+
+.ra-howto-item { padding: 10px 0; border-top: 1px solid rgba(255,255,255,0.05); }
+.ra-howto-item:first-child { border-top: none; padding-top: 0; }
+.ra-howto-name { color: #fff; font-weight: 600; font-size: 0.85rem; margin-bottom: 4px; }
+.ra-howto-steps { color: #9ca3af; font-size: 0.8rem; line-height: 1.55; }
+
+.ra-perm-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-top: 1px solid rgba(255,255,255,0.05); }
+.ra-perm-row:first-child { border-top: none; }
+.ra-perm-label { color: #e5e7eb; font-size: 0.84rem; font-weight: 500; }
+.ra-perm-hint { color: #7c818c; font-size: 0.75rem; margin-top: 2px; }
+.ra-seg { display: flex; background: rgba(0,0,0,0.25); border: 1px solid rgba(255,255,255,0.06); border-radius: 8px; overflow: hidden; flex-shrink: 0; }
+.ra-seg button { background: transparent; border: none; color: #9ca3af; padding: 6px 10px; font-size: 0.75rem; cursor: pointer; }
+.ra-seg button.sel-ask { background: rgba(59,130,246,0.2); color: #bfdbfe; }
+.ra-seg button.sel-always { background: rgba(34,197,94,0.2); color: #bbf7d0; }
+.ra-seg button.sel-deny { background: rgba(239,68,68,0.2); color: #fecaca; }
+
+.ra-risk-row { display: flex; align-items: center; justify-content: space-between; padding: 7px 0; color: #d1d5db; font-size: 0.82rem; }
+
+.ra-activity { max-height: 320px; overflow-y: auto; }
+.ra-act-row { display: flex; gap: 10px; align-items: baseline; padding: 6px 0; border-top: 1px solid rgba(255,255,255,0.04); font-size: 0.8rem; }
+.ra-act-row:first-child { border-top: none; }
+.ra-act-time { color: #6b7280; font-variant-numeric: tabular-nums; flex-shrink: 0; }
+.ra-act-icon { flex-shrink: 0; width: 16px; text-align: center; }
+.ra-act-text { color: #d1d5db; word-break: break-word; }
+.ra-act-err { color: #fca5a5; font-size: 0.75rem; }
+.ra-empty { color: #6b7280; font-size: 0.8rem; }
+
+.ra-approval { width: 560px; }
+.ra-approval-title { background: none; -webkit-text-fill-color: #fff; color: #fff; }
+.ra-queue { color: #9ca3af; font-size: 0.8rem; }
+.ra-approval-cat { color: #9ca3af; font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.4px; margin-bottom: 6px; }
+.ra-approval-summary { color: #fff; font-size: 1rem; line-height: 1.5; margin-bottom: 14px; word-break: break-word; }
+.ra-risk-chip {
+    display: inline-block; background: rgba(239,68,68,0.12); color: #fecaca; border: 1px solid rgba(239,68,68,0.25);
+    border-radius: 20px; padding: 4px 10px; font-size: 0.78rem; margin: 0 6px 6px 0;
+}
+.ra-approval-details { margin: 8px 0 18px 0; }
+.ra-approval-details summary { color: #9ca3af; font-size: 0.8rem; cursor: pointer; }
+.ra-approval-details pre {
+    max-height: 220px; overflow: auto; background: rgba(0,0,0,0.35); border: 1px solid rgba(255,255,255,0.06);
+    border-radius: 8px; padding: 10px; color: #d1d5db; font-size: 0.75rem; white-space: pre-wrap; word-break: break-word;
+}
+.ra-btn-allow { background: rgba(59,130,246,0.25); color: #dbeafe; }
+.ra-btn-allow:hover { background: rgba(59,130,246,0.4); }
+.ra-btn-always { background: #22c55e; color: #052e16; }
+.ra-btn-always:hover { background: #16a34a; }
+.ra-always-note { text-align: right; }

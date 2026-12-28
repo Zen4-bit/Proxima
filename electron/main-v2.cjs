@@ -1,6 +1,6 @@
 // Proxima — Electron Main Process.
 
-const { app, BrowserWindow, ipcMain, shell, session, clipboard, safeStorage } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, session, clipboard, safeStorage, globalShortcut } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const net = require('net');
@@ -24,11 +24,22 @@ const providerSender = require('./providers/sender.cjs');
 const { registerCoreHandlers } = require('./ipc/core.cjs');
 const { registerSettingsHandlers } = require('./ipc/settings.cjs');
 const { registerCLIHandlers } = require('./ipc/cli.cjs');
+const { registerRemoteAgentHandlers } = require('./ipc/remote-agent.cjs');
+const { registerWindowShortcutHandlers } = require('./ipc/window-shortcut.cjs');
+const { createRemoteAgent } = require('./agent/remote-agent.cjs');
+const { createWindowShortcut, createWindowToggle } = require('./window-shortcut.cjs');
 const pythonEnv = require('./python-env.cjs');
 const envCheck = require('./env-check.cjs');
+const { guardSitePermissions } = require('./site-permissions.cjs');
 
-const CHROME_VERSION = (process.versions && process.versions.chrome) || '130.0.6723.191';
-const CHROME_UA = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${CHROME_VERSION} Safari/537.36`;
+process.on('unhandledRejection', (reason) => {
+    console.error('[Main] Unhandled promise rejection:', reason && reason.stack ? reason.stack : reason);
+});
+process.on('uncaughtException', (err) => {
+    console.error('[Main] Uncaught exception:', err && err.stack ? err.stack : err);
+});
+
+const CHROME_UA = require('./browser-identity.cjs').browserIdentity().chromeUserAgent;
 
 app.commandLine.appendSwitch('user-agent', CHROME_UA);
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled');
@@ -37,7 +48,12 @@ app.commandLine.appendSwitch('disable-features', 'ElectronSerialChooser,OutOfBli
 app.userAgentFallback = CHROME_UA;
 
 app.on('ready', () => {
+    if (!gotSingleInstanceLock) return;
     session.defaultSession.setUserAgent(CHROME_UA);
+    const appContents = () => (mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : null);
+    for (const ses of [session.defaultSession, ...PROVIDER_PARTITIONS.map((p) => session.fromPartition(p))]) {
+        try { guardSitePermissions(ses, appContents); } catch (e) { console.warn('[Permissions] Could not set site rules:', e.message); }
+    }
 
     clearProviderCachesOnStartup().catch((e) =>
         console.warn('[CacheClean] failed:', e && e.message)
@@ -76,6 +92,21 @@ if (process.env.PROXIMA_DATA_DIR) {
         console.warn('[Startup] Could not set custom userData path:', e.message);
     }
 }
+// A second instance would overwrite the IPC port and token files that connected clients use.
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+let appIsQuitting = false;
+if (!gotSingleInstanceLock) {
+    console.log('[Startup] Proxima is already running; showing that window instead.');
+    app.quit();
+} else {
+    app.on('second-instance', () => {
+        if (!mainWindow || mainWindow.isDestroyed()) return;
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+    });
+}
+
 const userDataPath = app.getPath('userData');
 const settingsPath = path.join(userDataPath, 'settings.json');
 const enabledProvidersPath = path.join(userDataPath, 'enabled-providers.json');
@@ -99,6 +130,9 @@ function provisionIpcToken() {
 let mainWindow;
 let browserManager;
 let ipcServer;
+let remoteAgent = null;
+const windowToggle = createWindowToggle({ getWindow: () => mainWindow, app });
+let windowShortcut = null;
 
 const defaultSettings = {
     providers: {
@@ -110,7 +144,8 @@ const defaultSettings = {
     ipcPort: 19222,
     theme: 'dark',
     headlessMode: false,
-    startMinimized: false
+    startMinimized: false,
+    toggleShortcut: null
 };
 
 function loadSettings() {
@@ -165,7 +200,16 @@ function saveEnabledProviders(settings) {
     }
 }
 
+let windowCreated = false;
+
 function createWindow() {
+    if (windowCreated) {
+        // IPC handlers and servers are bound to the first window, so a new one needs a relaunch.
+        app.relaunch();
+        app.quit();
+        return;
+    }
+    windowCreated = true;
     const settings = loadSettings();
     const isHeadless = settings.headlessMode || process.argv.includes('--headless');
     const startMinimized = settings.startMinimized || process.argv.includes('--minimized');
@@ -256,6 +300,13 @@ function createWindow() {
         console.log('[Agent Hub] All providers initialized and ready!');
     });
 
+    mainWindow.on('close', (event) => {
+        if (process.platform === 'darwin' && !appIsQuitting) {
+            event.preventDefault();
+            mainWindow.hide();
+        }
+    });
+
     mainWindow.on('closed', () => {
         if (browserManager) {
             browserManager.destroy();
@@ -277,7 +328,8 @@ function createWindow() {
                 const s = loadSettings();
                 return Object.entries(s.providers)
                     .filter(([_, c]) => c.enabled).map(([n]) => n);
-            }
+            },
+            getFileReferenceEnabled: () => fileReferenceEnabled,
         });
         if (currentSettings.restApiEnabled) {
             startRestAPI();
@@ -312,12 +364,7 @@ function bootstrapPythonEnvironment() {
                 mainWindow.webContents.send('env-status', _envReport);
             }
 
-            if (result.ok) {
-                const s = loadSettings();
-                if (s.restApiEnabled && isRestAPIRunning()) {
-                    console.log('[Env] Python ready — agent Web UI will use managed interpreter on next start');
-                }
-            }
+            if (remoteAgent) remoteAgent.autoStart();
         } catch (e) {
             console.error('[Env] Bootstrap error:', e.message);
             _envReport.python = { status: 'error', message: e.message };
@@ -325,39 +372,50 @@ function bootstrapPythonEnvironment() {
     })();
 }
 
+const providerQueues = {};
+// Cancelled tasks are skipped in turn; the chain is never reset, so tasks never overlap.
+const queuedTasks = new Set();
+
+function enqueueForProvider(provider, task, ticket = null) {
+    if (!provider) return task();
+    const key = String(provider).split(':')[0];
+    const entry = ticket || {};
+    entry.provider = key;
+    queuedTasks.add(entry);
+    const run = () => {
+        queuedTasks.delete(entry);
+        if (entry.cancelled) {
+            return typeof entry.onCancelled === 'function'
+                ? entry.onCancelled()
+                : { success: false, error: 'Request cancelled by user' };
+        }
+        return task();
+    };
+    const prev = providerQueues[key] || Promise.resolve();
+    const next = prev.then(run, run);
+    providerQueues[key] = next.catch(() => { });
+    return next;
+}
+
+function clearProviderQueue(provider) {
+    const key = provider ? String(provider).split(':')[0] : '';
+    for (const entry of queuedTasks) {
+        if (!key || entry.provider === key) entry.cancelled = true;
+    }
+    cancelProvider(key);
+}
+
 function startIPCServer() {
     const DEFAULT_IPC_PORT = 19222;
 
     provisionIpcToken();
 
-    const providerQueues = {};
-
-    function enqueueForProvider(provider, task) {
-        if (!provider) return task();
-        if (!providerQueues[provider]) providerQueues[provider] = Promise.resolve();
-
-        const prev = providerQueues[provider];
-        const next = prev.then(task, task);
-        providerQueues[provider] = next.catch(() => { });
-        return next;
-    }
-
-    function clearProviderQueue(provider) {
-        if (provider) {
-            providerQueues[provider] = Promise.resolve();
-            cancelProvider(provider);
-        } else {
-            for (const p in providerQueues) {
-                providerQueues[p] = Promise.resolve();
-                cancelProvider(p);
-            }
-        }
-    }
-
     const MAX_IPC_CONNECTIONS = 32;
     const MAX_IPC_BUFFER_BYTES = 8 * 1024 * 1024;
     const IPC_SOCKET_IDLE_MS = 10 * 60 * 1000;
+    const HEARTBEAT_MS = 60 * 1000;
     let _ipcConnCount = 0;
+    let _ipcConnSeq = 0;
 
     ipcServer = net.createServer((socket) => {
         if (_ipcConnCount >= MAX_IPC_CONNECTIONS) {
@@ -365,7 +423,16 @@ function startIPCServer() {
             return;
         }
         _ipcConnCount++;
-        socket.once('close', () => { _ipcConnCount = Math.max(0, _ipcConnCount - 1); });
+        const connId = ++_ipcConnSeq;
+        const inFlight = new Map();
+        const stopRequest = (entry) => {
+            entry.ticket.cancelled = true;
+            if (entry.started && entry.sendRequestId) cancelRequest(entry.sendRequestId);
+        };
+        socket.once('close', () => {
+            _ipcConnCount = Math.max(0, _ipcConnCount - 1);
+            for (const entry of inFlight.values()) stopRequest(entry);
+        });
 
         try { socket.setKeepAlive(true, 60 * 1000); } catch (e) { }
 
@@ -374,9 +441,11 @@ function startIPCServer() {
         });
 
         let buffer = '';
+        // setEncoding keeps multi-byte characters split across chunks intact.
+        socket.setEncoding('utf8');
 
         socket.on('data', (data) => {
-            buffer += data.toString();
+            buffer += data;
 
             if (buffer.length > MAX_IPC_BUFFER_BYTES) {
                 console.error('[IPC] Receive buffer exceeded cap — dropping connection');
@@ -410,21 +479,55 @@ function startIPCServer() {
                 }
 
                 const provider = request.provider || null;
+                const reply = (payload) => {
+                    if (socket.writable && !socket.destroyed) {
+                        try { socket.write(JSON.stringify({ ...payload, requestId: request.requestId }) + '\n'); } catch (e) { }
+                    }
+                };
+
+                // A cancel must not wait behind the request it is meant to stop.
+                if (request.action === 'cancel') {
+                    const target = request.data && request.data.ipcRequestId;
+                    if (target !== undefined && target !== null) {
+                        const entry = inFlight.get(target);
+                        if (entry) stopRequest(entry);
+                        reply({ success: true, cancelled: !!entry, ipcRequestId: target });
+                    } else {
+                        handleMCPRequest(request).then(reply, (e) => reply({ success: false, error: e.message }));
+                    }
+                    continue;
+                }
+
+                if (request.action === 'sendMessage' && request.data && typeof request.data === 'object' && !request.data.requestId) {
+                    request.data.requestId = `ipc-${connId}-${request.requestId}`;
+                }
+                const entry = {
+                    ticket: { cancelled: false },
+                    started: false,
+                    sendRequestId: (request.data && request.data.requestId) || null,
+                };
+                const known = request.requestId !== undefined && request.requestId !== null;
+                if (known) inFlight.set(request.requestId, entry);
+
+                // Heartbeats start before queuing, so clients waiting in line do not time out.
+                const hb = setInterval(() => reply({ type: 'heartbeat' }), HEARTBEAT_MS);
+                if (hb.unref) hb.unref();
+                const finished = () => {
+                    clearInterval(hb);
+                    if (known && inFlight.get(request.requestId) === entry) inFlight.delete(request.requestId);
+                };
+                entry.ticket.onCancelled = () => {
+                    finished();
+                    reply({ success: false, error: 'Request cancelled by user' });
+                    return null;
+                };
 
                 const task = async () => {
-                    const HEARTBEAT_MS = 60 * 1000;
-                    let hb = setInterval(() => {
-                        if (socket.writable && !socket.destroyed) {
-                            try {
-                                socket.write(JSON.stringify({
-                                    type: 'heartbeat',
-                                    requestId: request.requestId,
-                                }) + '\n');
-                            } catch (e) { }
-                        }
-                    }, HEARTBEAT_MS);
-                    if (hb.unref) hb.unref();
-
+                    if (socket.destroyed || entry.ticket.cancelled) {
+                        finished();
+                        return;
+                    }
+                    entry.started = true;
                     try {
                         const response = await handleMCPRequest(request);
                         response.requestId = request.requestId;
@@ -435,15 +538,13 @@ function startIPCServer() {
                         }
                     } catch (e) {
                         console.error('[IPC] Error:', e.message);
-                        if (socket.writable && !socket.destroyed) {
-                            socket.write(JSON.stringify({ error: e.message, requestId: request.requestId }) + '\n');
-                        }
+                        reply({ error: e.message });
                     } finally {
-                        clearInterval(hb);
+                        finished();
                     }
                 };
 
-                enqueueForProvider(provider, task);
+                enqueueForProvider(provider, task, entry.ticket);
             }
         });
 
@@ -588,6 +689,7 @@ async function handleMCPRequest(request) {
                 }
                 const targetProvider = engineOverride ? `${baseProviderName}:${engineOverride}` : baseProviderName;
                 const conversationId = data.conversationId || data.conversation_id || data.sessionId || data.session_id || null;
+                const sendRequestId = data.requestId || null;
 
                 const byokKey = byok.keys.isEnabled() ? byok.keys.getKey(baseProviderName) : null;
                 if (byokKey) {
@@ -614,38 +716,18 @@ async function handleMCPRequest(request) {
                 }
 
                 if (data.filePath && fileReferenceEnabled) {
-                    try {
-                        const uploadResult = await uploadFileToProvider(provider, data.filePath);
-                        await sleep(1000);
-                        const result = await sendMessageToProvider(
-                            targetProvider,
-                            data.message,
-                            uploadResult.imageToken ? {
-                                imageToken: uploadResult.imageToken,
-                                mimeType: uploadResult.mimeType,
-                                filename: uploadResult.fileName,
-                                fileSize: uploadResult.fileSize
-                            } : null,
-                            data.onChunk,
-                            conversationId
-                        );
-                        if (!result.response && result.error) {
-                            return { success: false, provider, error: result.error, fileUploaded: uploadResult };
-                        }
-                        if (!result.response || result.response.length === 0) {
-                            return { success: false, provider, error: `${provider} returned empty response after all retries`, fileUploaded: uploadResult };
-                        }
-                        return { success: true, provider, response: result.response, fileUploaded: uploadResult };
-                    } catch (fileErr) {
-                        console.error('[MCP] File upload failed:', fileErr.message);
-                        const result = await sendMessageToProvider(targetProvider, data.message, null, data.onChunk, conversationId);
-                        if (!result.response || result.response.length === 0) {
-                            return { success: false, provider, error: result.error || `${provider} returned empty response`, fileError: fileErr.message };
-                        }
-                        return { success: true, provider, response: result.response, fileError: fileErr.message };
+                    const sent = await sendWithFile(baseProviderName, targetProvider, data.message, data.filePath, data.onChunk, conversationId, sendRequestId);
+                    const result = sent.result;
+                    const extra = sent.fileError ? {} : { fileUploaded: sent.uploadResult };
+                    if (!result.response && result.error) {
+                        return { success: false, provider, error: result.error, ...extra };
                     }
+                    if (!result.response || result.response.length === 0) {
+                        return { success: false, provider, error: `${provider} returned empty response after all retries`, ...extra };
+                    }
+                    return { success: true, provider, response: result.response, ...extra };
                 } else {
-                    const result = await sendMessageToProvider(targetProvider, data.message, null, data.onChunk, conversationId);
+                    const result = await sendMessageToProvider(targetProvider, data.message, null, data.onChunk, conversationId, sendRequestId);
                     if (!result.response && result.error) {
                         return { success: false, provider, error: result.error };
                     }
@@ -657,6 +739,9 @@ async function handleMCPRequest(request) {
             }
 
             case 'cancel': {
+                if (data && data.requestId) {
+                    return { success: true, cancelled: cancelRequest(data.requestId), requestId: data.requestId };
+                }
                 const targetP = provider || (data && data.provider) || null;
                 clearProviderQueue(targetP);
                 return { success: true, cancelled: true, provider: targetP || 'all' };
@@ -667,7 +752,8 @@ async function handleMCPRequest(request) {
                     return { success: false, error: 'File reference is disabled. Enable it in Agent Hub settings.' };
                 }
                 try {
-                    const uploadResult = await uploadFileToProvider(provider, data.filePath);
+                    const uploadConversationId = data.conversationId || data.conversation_id || data.sessionId || data.session_id || null;
+                    const uploadResult = await uploadFileToProvider(String(provider || '').split(':')[0], data.filePath, uploadConversationId);
                     return { success: true, provider, ...uploadResult };
                 } catch (uploadErr) {
                     return { success: false, error: uploadErr.message };
@@ -678,30 +764,19 @@ async function handleMCPRequest(request) {
                     return { success: false, error: 'File reference is disabled. Enable it in Agent Hub settings.' };
                 }
                 try {
-                    let fileResult = null;
-                    if (data.filePath && fileReferenceEnabled) {
-                        fileResult = await uploadFileToProvider(provider, data.filePath);
-                    }
-
-                    const targetProviderWithFile = data.engine ? `${provider}:${data.engine}` : provider;
+                    const baseWithFile = String(provider || '').split(':')[0];
+                    const targetProviderWithFile = data.engine ? `${baseWithFile}:${data.engine}` : provider;
                     const conversationIdWithFile = data.conversationId || data.conversation_id || data.sessionId || data.session_id || null;
-                    const msgResult = await sendMessageToProvider(
-                        targetProviderWithFile,
-                        data.message,
-                        fileResult && fileResult.imageToken ? {
-                            imageToken: fileResult.imageToken,
-                            mimeType: fileResult.mimeType,
-                            filename: fileResult.fileName,
-                            fileSize: fileResult.fileSize
-                        } : null,
-                        null,
-                        conversationIdWithFile
-                    );
+                    const sent = data.filePath
+                        ? await sendWithFile(baseWithFile, targetProviderWithFile, data.message, data.filePath, null, conversationIdWithFile, data.requestId || null)
+                        : { result: await sendMessageToProvider(targetProviderWithFile, data.message, null, null, conversationIdWithFile, data.requestId || null) };
+                    if (sent.fileError) return { success: false, error: sent.fileError };
+                    const msgResult = sent.result;
                     const finalResponse = (msgResult && msgResult.response) || '';
                     return {
                         success: true,
                         provider,
-                        fileUploaded: fileResult,
+                        fileUploaded: sent.uploadResult || null,
                         messageSent: msgResult,
                         response: finalResponse
                     };
@@ -734,28 +809,15 @@ async function handleMCPRequest(request) {
                 }
 
             case 'showWindow':
-                if (mainWindow) {
-                    mainWindow.show();
-                    mainWindow.focus();
-                }
+                windowToggle.show();
                 return { success: true, visible: true };
 
             case 'hideWindow':
-                if (mainWindow) {
-                    mainWindow.hide();
-                }
+                windowToggle.hide();
                 return { success: true, visible: false };
 
             case 'toggleWindow':
-                if (mainWindow) {
-                    if (mainWindow.isVisible()) {
-                        mainWindow.hide();
-                    } else {
-                        mainWindow.show();
-                        mainWindow.focus();
-                    }
-                }
-                return { success: true, visible: mainWindow?.isVisible() };
+                return { success: true, visible: windowToggle.toggle() };
 
             case 'isWindowVisible':
                 return { success: true, visible: mainWindow?.isVisible() || false };
@@ -768,10 +830,10 @@ async function handleMCPRequest(request) {
                     const settings = loadSettings();
                     settings.headlessMode = data.enabled;
                     saveSettings(settings);
-                    if (data.enabled && mainWindow) {
-                        mainWindow.hide();
-                    } else if (!data.enabled && mainWindow) {
-                        mainWindow.show();
+                    if (data.enabled) {
+                        windowToggle.hide();
+                    } else {
+                        windowToggle.show({ focus: false });
                     }
                     return { success: true, headlessMode: data.enabled };
                 }
@@ -796,6 +858,7 @@ async function handleMCPRequest(request) {
 }
 
 function initModules() {
+    fileReferenceEnabled = loadSettings().fileReferenceEnabled !== false;
     const deps = { browserManager, providerAPI };
     providerSender.init(deps);
 
@@ -806,14 +869,72 @@ function initModules() {
         startRestAPI, stopRestAPI, isRestAPIRunning,
         generateApiKey, revokeApiKey, loadApiKey,
         getFileReferenceEnabled: () => fileReferenceEnabled,
-        setFileReferenceEnabled: (v) => { fileReferenceEnabled = !!v; },
+        setFileReferenceEnabled: (v) => {
+            fileReferenceEnabled = !!v;
+            // Persisted because the MCP server process reads this setting.
+            const s = loadSettings();
+            s.fileReferenceEnabled = fileReferenceEnabled;
+            saveSettings(s);
+        },
     };
     registerCoreHandlers(handlerDeps);
     registerSettingsHandlers(handlerDeps);
     registerCLIHandlers(handlerDeps);
+
+    if (!windowShortcut) {
+        windowShortcut = createWindowShortcut({
+            globalShortcut, loadSettings, saveSettings,
+            onPress: () => windowToggle.toggle(),
+        });
+        registerWindowShortcutHandlers({ windowShortcut });
+        windowShortcut.start();
+    }
+
+    if (!remoteAgent) {
+        remoteAgent = createRemoteAgent({
+            loadSettings, saveSettings,
+            getWindow: () => mainWindow,
+            resolvePython: () => pythonEnv.resolveInterpreter(),
+            ensurePython: () => pythonEnv.ensureReadyInterpreter((line) => {
+                if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('python-env-progress', line);
+            }),
+            agentDir: () => pythonEnv.getAgentSourceDir(),
+            askAi: remoteAskAi,
+            listAi: async () => connectedAiModels(),
+            notify: (title, body) => {
+                const { Notification } = require('electron');
+                if (Notification.isSupported()) new Notification({ title, body: String(body || '').slice(0, 200) }).show();
+            },
+        });
+        registerRemoteAgentHandlers({ remoteAgent });
+    }
 }
 
-const { sendMessageToProvider, cancelProvider } = providerSender;
+function connectedAiModels() {
+    const s = loadSettings();
+    const session = Object.entries(s.providers || {}).filter(([, c]) => c && c.enabled).map(([n]) => n);
+    const keys = byok.keys.isEnabled() ? byok.keys.listConfigured() : [];
+    return [...new Set([...session, ...keys])];
+}
+
+async function remoteAskAi({ model, message, new_chat: newChat }) {
+    const name = String(model || '').trim().toLowerCase();
+    const base = name.split(':')[0];
+    const available = connectedAiModels();
+    if (!message) return { ok: false, error: 'The message is empty.' };
+    if (!available.includes(base)) {
+        return { ok: false, error: `'${base || model}' is not connected in Proxima. Connected: ${available.join(', ') || 'none'}.` };
+    }
+    if (newChat) {
+        await enqueueForProvider(base, () => handleMCPRequest({ action: 'newConversation', provider: base }));
+    }
+    const res = await enqueueForProvider(base, () => handleMCPRequest({
+        action: 'sendMessage', provider: name, data: { message: String(message) },
+    }));
+    return res && res.success ? { ok: true, text: res.response } : { ok: false, error: (res && res.error) || 'No answer.' };
+}
+
+const { sendMessageToProvider, cancelProvider, cancelRequest } = providerSender;
 
 function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
 
@@ -869,8 +990,14 @@ function setupAutoUpdater() {
 
     // IPC: Quit and install downloaded update immediately
     ipcMain.handle('updater-install', () => {
+        appIsQuitting = true;
         autoUpdater.quitAndInstall(false, true);
     });
+    if (process.platform === 'darwin') {
+        try {
+            require('electron').autoUpdater.on('before-quit-for-update', () => { appIsQuitting = true; });
+        } catch (e) { }
+    }
 
     // Auto-check on startup (delay 5s to let the app fully load)
     setTimeout(() => {
@@ -884,10 +1011,41 @@ function setupAutoUpdater() {
 
 let fileReferenceEnabled = true;
 
-async function uploadFileToProvider(provider, filePath) {
+// Upload and send share one queue turn, so no other request runs in between.
+async function sendWithFile(baseProvider, targetProvider, message, filePath, onChunk, conversationId, requestId) {
+    let uploadResult = null;
+    const prepare = async () => {
+        try {
+            uploadResult = await uploadFileToProvider(baseProvider, filePath, conversationId);
+            await sleep(1000);
+        } catch (e) {
+            console.error('[MCP] File upload failed:', e.message);
+            const name = path.basename(String(filePath || '')) || 'the file';
+            const reason = String((e && e.message) || 'upload failed').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 200);
+            const err = new Error(`Could not attach ${name} (${reason}), so the message was not sent. Try again, or send the message without the file.`);
+            err.fileError = true;
+            throw err;
+        }
+        return uploadResult && uploadResult.imageToken ? {
+            imageToken: uploadResult.imageToken,
+            mimeType: uploadResult.mimeType,
+            filename: uploadResult.fileName,
+            fileSize: uploadResult.fileSize
+        } : null;
+    };
+    try {
+        const result = await sendMessageToProvider(targetProvider, message, null, onChunk, conversationId, requestId, prepare);
+        return { result, uploadResult, fileError: null };
+    } catch (e) {
+        if (e && e.fileError) return { result: { response: null, error: e.message }, uploadResult: null, fileError: e.message };
+        throw e;
+    }
+}
+
+async function uploadFileToProvider(provider, filePath, conversationId = null) {
     const webContents = browserManager.getWebContents(provider);
     if (!webContents) {
-        throw new Error(`Provider ${provider} not initialized`);
+        throw new Error(`${provider} is not open in Proxima yet`);
     }
 
     if (!fs.existsSync(filePath)) {
@@ -975,7 +1133,7 @@ async function uploadFileToProvider(provider, filePath) {
         try {
             await providerAPI.ensureAPI(provider, webContents);
             const token = await webContents.executeJavaScript(
-                `window.__proximaClaude.uploadFileToClaude(${JSON.stringify(fileBase64)}, ${JSON.stringify(fileName)}, ${JSON.stringify(fileMimeType)})`
+                `window.__proximaClaude.uploadFileToClaude(${JSON.stringify(fileBase64)}, ${JSON.stringify(fileName)}, ${JSON.stringify(fileMimeType)}, ${JSON.stringify(conversationId)})`
             );
             return {
                 success: true,
@@ -1028,12 +1186,9 @@ function getMimeType(filePath) {
     return mimeTypes[ext] || 'application/octet-stream';
 }
 
-app.whenReady().then(createWindow);
+if (gotSingleInstanceLock) app.whenReady().then(createWindow);
 
 app.on('window-all-closed', () => {
-    if (ipcServer) {
-        ipcServer.close();
-    }
     if (process.platform !== 'darwin') {
         app.quit();
     }
@@ -1043,11 +1198,21 @@ let _childrenCleanedUp = false;
 function cleanupSpawnedChildren() {
     if (_childrenCleanedUp) return;
     _childrenCleanedUp = true;
+    try { if (remoteAgent) remoteAgent.shutdown(); } catch (e) { }
     try { stopRestAPI(); } catch (e) { }
     if (ipcServer) { try { ipcServer.close(); } catch { } }
 }
 
-app.on('before-quit', cleanupSpawnedChildren);
+app.on('before-quit', () => {
+    appIsQuitting = true;
+    cleanupSpawnedChildren();
+});
+
+app.on('will-quit', () => {
+    try { if (windowShortcut) windowShortcut.stop(); } catch (e) { }
+    if (!gotSingleInstanceLock) return;
+    try { globalShortcut.unregisterAll(); } catch (e) { }
+});
 
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
     process.on(sig, () => {
@@ -1057,24 +1222,14 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
 }
 
 app.on('activate', () => {
-    if (mainWindow === null) {
+    if (!gotSingleInstanceLock) return;
+    if (mainWindow && !mainWindow.isDestroyed()) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.show();
+        mainWindow.focus();
+    } else {
         createWindow();
     }
 });
 
-app.on('certificate-error', (event, webContents, url, error, certificate, callback) => {
-    const trustedDomains = ['perplexity.ai', 'openai.com', 'chatgpt.com', 'claude.ai', 'anthropic.com', 'gemini.google.com', 'accounts.google.com'];
-    let host;
-    try {
-        host = new URL(url).hostname.toLowerCase();
-    } catch {
-        return callback(false);
-    }
-    const trusted = trustedDomains.some(domain => host === domain || host.endsWith('.' + domain));
-    if (trusted) {
-        event.preventDefault();
-        callback(true);
-    } else {
-        callback(false);
-    }
-});
+// No 'certificate-error' handler on purpose: Electron then rejects invalid certificates.

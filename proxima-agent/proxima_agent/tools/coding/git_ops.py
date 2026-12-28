@@ -2,33 +2,47 @@
 Provides git operations like status, diff, log, blame, commit, stash, and checkout.
 """
 import os
-import subprocess
+
+from ..system import proc_tree
+
+# Timeouts in seconds; commit hooks may run formatters, linters or tests.
+_SLOW_COMMANDS = {"commit": 600, "push": 300, "pull": 300, "fetch": 300, "clone": 900,
+                  "merge": 300, "rebase": 300, "stash": 120, "gc": 600}
 
 
 def _git(args, cwd=None):
     """Runs a git command with arguments under a timeout limit."""
+    return run_git(args, cwd)[1]
+
+
+def run_git(args, cwd=None, timeout=None):
+    """Runs git with UTF-8 output and returns (succeeded, output); a timeout stops git and its hooks."""
     env = {
         **os.environ,
         "GIT_TERMINAL_PROMPT": "0",
         "GIT_PAGER": "cat",
         "GIT_OPTIONAL_LOCKS": "0",
     }
+    limit = timeout or _SLOW_COMMANDS.get(str(args[0]) if args else "", 60)
     try:
-        result = subprocess.run(
-            ["git", *args], shell=False, capture_output=True, text=True,
-            cwd=cwd or os.getcwd(), env=env, timeout=30
-        )
-    except subprocess.TimeoutExpired:
-        return f"git command timed out after 30s: git {' '.join(str(a) for a in args)}"
+        result = proc_tree.run(["git", *args], cwd=cwd or os.getcwd(), env=env,
+                               timeout=limit, encoding="utf-8")
+    except FileNotFoundError:
+        return False, "Git is not installed (or not on PATH)."
+    except OSError as e:
+        return False, f"Could not run git: {e}"
+    if result.timed_out:
+        return False, (f"git command timed out after {limit}s and was stopped: "
+                       f"git {' '.join(str(a) for a in args)}")
 
     out = (result.stdout or "")
     err = (result.stderr or "")
     if result.returncode != 0:
         combined = (out + ("\n" if out.strip() and err.strip() else "") + err).strip()
-        return combined or f"git {args[0]} failed (exit {result.returncode})"
+        return False, combined or f"git {args[0]} failed (exit {result.returncode})"
     if out.strip():
-        return out.strip()
-    return err.strip()
+        return True, out.strip()
+    return True, err.strip()
 
 
 def git_status(cwd=None):

@@ -6,7 +6,8 @@
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
-let version = '5.5.0';
+const userData = require('../src/utils/user-data.cjs');
+let version = '0.0.0';
 try { version = require('../package.json').version; } catch (e) { }
 
 const API_HOST = process.env.PROXIMA_HOST || '127.0.0.1';
@@ -16,38 +17,20 @@ function resolveRestPort() {
         const p = parseInt(process.env.PROXIMA_REST_PORT || process.env.PROXIMA_PORT, 10);
         if (Number.isInteger(p) && p > 0 && p <= 65535) return p;
     }
-    try {
-        const candidates = [];
-        if (process.env.PROXIMA_DATA_DIR) {
-            candidates.push(path.join(process.env.PROXIMA_DATA_DIR, 'rest-port.json'));
-        } else {
-            const home = process.env.HOME || require('os').homedir();
-            if (process.platform === 'win32') {
-                const base = process.env.APPDATA || path.join(process.env.USERPROFILE || home, 'AppData', 'Roaming');
-                candidates.push(path.join(base, 'Proxima', 'rest-port.json'), path.join(base, 'proxima', 'rest-port.json'));
-            } else if (process.platform === 'darwin') {
-                const base = path.join(home, 'Library', 'Application Support');
-                candidates.push(path.join(base, 'Proxima', 'rest-port.json'), path.join(base, 'proxima', 'rest-port.json'));
-            } else {
-                const xdg = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
-                candidates.push(path.join(xdg, 'Proxima', 'rest-port.json'), path.join(xdg, 'proxima', 'rest-port.json'));
-            }
-        }
-        const existing = candidates.filter(f => fs.existsSync(f));
-        if (existing.length > 1) {
-            existing.sort((a, b) => {
-                try { return fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs; } catch { return 0; }
-            });
-        }
-        for (const portFilePath of existing) {
-            try {
-                const data = JSON.parse(fs.readFileSync(portFilePath, 'utf8'));
-                const p = parseInt(data.port, 10);
-                if (Number.isInteger(p) && p > 0 && p <= 65535) return p;
-            } catch {}
-        }
-    } catch {}
-    return 3210;
+    const data = userData.readJsonFile(userData.getUserDataFile('rest-port.json'));
+    const p = data ? parseInt(data.port, 10) : NaN;
+    return Number.isInteger(p) && p > 0 && p <= 65535 ? p : 3210;
+}
+
+function resolveApiKey() {
+    const fromEnv = (process.env.PROXIMA_API_KEY || '').trim();
+    if (fromEnv) return fromEnv;
+    try { return userData.readSavedApiKey(); } catch { return null; }
+}
+
+function requestHeaders(extra = {}) {
+    const key = resolveApiKey();
+    return key ? { ...extra, Authorization: `Bearer ${key}` } : { ...extra };
 }
 
 function getApiBase() {
@@ -89,6 +72,9 @@ function hr(title) {
     return colorize(c.gray, lineChar.repeat(leftLen)) + colorize(c.bold + c.cyan, titleStr) + colorize(c.gray, lineChar.repeat(rightLen));
 }
 
+// Matches Proxima's 6-minute answer limit.
+const REQUEST_TIMEOUT_MS = 6 * 60 * 1000;
+
 function apiRequest(method, path, body = null) {
     return new Promise((resolve, reject) => {
         const url = new URL(path, getApiBase());
@@ -97,12 +83,13 @@ function apiRequest(method, path, body = null) {
             port: url.port,
             path: url.pathname,
             method,
-            headers: { 'Content-Type': 'application/json' },
-            timeout: 120000
+            headers: requestHeaders({ 'Content-Type': 'application/json' }),
+            timeout: REQUEST_TIMEOUT_MS
         };
 
         const req = http.request(options, (res) => {
             let data = '';
+            res.setEncoding('utf8');
             res.on('data', chunk => { data += chunk; });
             res.on('end', () => {
                 let parsed;
@@ -112,7 +99,8 @@ function apiRequest(method, path, body = null) {
                     const detail = parsed && parsed.error
                         ? (parsed.error.message || (typeof parsed.error === 'string' ? parsed.error : JSON.stringify(parsed.error)))
                         : (parsed && parsed.raw ? String(parsed.raw).slice(0, 500) : '');
-                    const err = new Error(`Gateway returned HTTP ${res.statusCode}${detail ? `: ${detail}` : ''}`);
+                    const hint = res.statusCode === 401 ? ' (set PROXIMA_API_KEY to the key shown in Proxima, Settings)' : '';
+                    const err = new Error(`Gateway returned HTTP ${res.statusCode}${detail ? `: ${detail}` : ''}${hint}`);
                     err.status = res.statusCode;
                     err.data = parsed;
                     reject(err);
@@ -124,7 +112,7 @@ function apiRequest(method, path, body = null) {
 
         req.on('error', (e) => {
             if (e.code === 'ECONNREFUSED') {
-                reject(new Error('Cannot connect to Proxima. Is it running? (npm start)'));
+                reject(new Error('Cannot connect to Proxima. Open the Proxima app and make sure the REST API is turned on.'));
             } else {
                 reject(e);
             }
@@ -132,7 +120,7 @@ function apiRequest(method, path, body = null) {
 
         req.on('timeout', () => {
             req.destroy();
-            reject(new Error('Request timed out (120s). Provider may be slow.'));
+            reject(new Error(`No answer after ${REQUEST_TIMEOUT_MS / 1000}s. The AI may still be busy; try again.`));
         });
 
         if (body) req.write(JSON.stringify(body));
@@ -170,9 +158,11 @@ function fetchModelsInfo() {
         const req = http.request({
             hostname: API_HOST, port: resolveRestPort(),
             path: '/v1/models', method: 'GET',
+            headers: requestHeaders(),
             timeout: 2000
         }, (res) => {
             let data = '';
+            res.setEncoding('utf8');
             res.on('data', c => { data += c; });
             res.on('end', () => {
                 try {
@@ -193,6 +183,50 @@ function fetchModelsInfo() {
         });
         req.on('error', () => resolve(FALLBACK_INFO));
         req.on('timeout', () => { req.destroy(); resolve(FALLBACK_INFO); });
+        req.end();
+    });
+}
+
+const PROVIDER_NAMES = Object.freeze({
+    chatgpt: 'chatgpt', gpt: 'chatgpt', openai: 'chatgpt',
+    claude: 'claude', 'claude-latest': 'claude', anthropic: 'claude', sonnet: 'claude', opus: 'claude', haiku: 'claude',
+    gemini: 'gemini', google: 'gemini', bard: 'gemini',
+    perplexity: 'perplexity', pplx: 'perplexity', sonar: 'perplexity',
+    deepseek: 'deepseek', groq: 'groq', xai: 'xai', openrouter: 'openrouter', together: 'together',
+    fireworks: 'fireworks', mistral: 'mistral', nvidia: 'nvidia',
+});
+const GEMINI_ENGINES = new Set(['auto', 'latest', 'flash', 'pro', 'argon']);
+
+/** Prefixes a bare --model name with the target's provider (":" for sessions, "@" for API keys). */
+function modelFor(target, override, keyMode = 'session') {
+    const flag = typeof override === 'string' ? override.trim() : '';
+    const named = typeof target === 'string' ? target.trim() : '';
+    if (!flag) return named || 'auto';
+    const lowerFlag = flag.toLowerCase();
+    if (/[:@]/.test(flag) || lowerFlag === 'all' || PROVIDER_NAMES[lowerFlag]) return flag;
+    const provider = PROVIDER_NAMES[named.split(/[:@]/)[0].toLowerCase()];
+    if (!provider) return flag;
+    const sep = keyMode === 'api' && !(provider === 'gemini' && GEMINI_ENGINES.has(lowerFlag)) ? '@' : ':';
+    return `${provider}${sep}${flag}`;
+}
+
+function fetchKeyMode() {
+    return new Promise((resolve) => {
+        const req = http.request({
+            hostname: API_HOST, port: resolveRestPort(),
+            path: '/v1/byok/enabled', method: 'GET',
+            headers: requestHeaders(),
+            timeout: 2000
+        }, (res) => {
+            let data = '';
+            res.setEncoding('utf8');
+            res.on('data', c => { data += c; });
+            res.on('end', () => {
+                try { resolve(JSON.parse(data).enabled === true ? 'api' : 'session'); } catch { resolve('session'); }
+            });
+        });
+        req.on('error', () => resolve('session'));
+        req.on('timeout', () => { req.destroy(); resolve('session'); });
         req.end();
     });
 }
@@ -278,7 +312,8 @@ function usageError(msg) {
     process.exitCode = 1;
 }
 
-function readStdin() {
+/** Reads piped stdin: waits up to firstByteMs for the first byte, then reads pipes and files to the end. */
+function readStdin({ firstByteMs } = {}) {
     return new Promise((resolve) => {
         if (process.stdin.isTTY) { resolve(''); return; }
 
@@ -304,14 +339,24 @@ function readStdin() {
             resolve(data.trim());
         };
 
-        // Two-phase timeout for piped stdin
-        const NO_DATA_MS = 500;
-        const IDLE_AFTER_DATA_MS = 15000;
+        let stream = false;
+        try {
+            const fd = process.stdin.fd;
+            if (typeof fd === 'number') {
+                const st = require('fs').fstatSync(fd);
+                // Windows reports a pipe only through its mode bits (S_IFIFO).
+                const pipe = st.isFIFO() || (st.mode & 0o170000) === 0o010000;
+                stream = pipe || st.isFile() || st.isSocket();
+            }
+        } catch {}
+        const NO_DATA_MS = typeof firstByteMs === 'number' ? firstByteMs : (stream ? 1500 : 500);
+        // 0 = no idle timeout.
+        const IDLE_AFTER_DATA_MS = stream ? 0 : 15000;
         let windowMs = NO_DATA_MS;
 
         const arm = () => {
             if (idleTimer) clearTimeout(idleTimer);
-            idleTimer = setTimeout(finish, windowMs);
+            idleTimer = windowMs > 0 ? setTimeout(finish, windowMs) : null;
         };
 
         process.stdin.setEncoding('utf8');
@@ -385,12 +430,12 @@ async function cmdAsk(model, message, filePath = null, thinkingLevel = null) {
     }
 }
 
-async function cmdSearch(query) {
+async function cmdSearch(query, model = null) {
     const spinner = startSpinner('Searching...');
     try {
-        const { data } = await apiRequest('POST', '/v1/chat/completions', {
-            model: 'perplexity', message: query, function: 'search'
-        });
+        const body = { message: query, function: 'search' };
+        if (model) body.model = model;
+        const { data } = await apiRequest('POST', '/v1/chat/completions', body);
         spinner.stop(green('✓ Results found'));
         formatResponse(data);
     } catch (e) {
@@ -398,10 +443,11 @@ async function cmdSearch(query) {
     }
 }
 
-async function cmdTranslate(text, to, from) {
+async function cmdTranslate(text, to, from, model = null) {
     const spinner = startSpinner(`Translating to ${to}...`);
     try {
-        const body = { model: 'auto', message: text, function: 'translate', to };
+        const body = { message: text, function: 'translate', to };
+        if (model) body.model = model;
         if (from) body.from = from;
         const { data } = await apiRequest('POST', '/v1/chat/completions', body);
         spinner.stop(green('✓ Translated'));
@@ -411,11 +457,12 @@ async function cmdTranslate(text, to, from) {
     }
 }
 
-async function cmdCode(action, description, language) {
+async function cmdCode(action, description, language, model = null) {
     const _verb = { generate: 'Generating', review: 'Reviewing', explain: 'Explaining', debug: 'Debugging' }[action] || 'Processing';
     const spinner = startSpinner(`${_verb} code...`);
     try {
-        const body = { model: 'claude', message: description, function: 'code', action };
+        const body = { message: description, function: 'code', action };
+        if (model) body.model = model;
         if (language) body.language = language;
         const { data } = await apiRequest('POST', '/v1/chat/completions', body);
         spinner.stop(green('✓ Done'));
@@ -425,12 +472,12 @@ async function cmdCode(action, description, language) {
     }
 }
 
-async function cmdDebate(topic) {
+async function cmdDebate(topic, model = null) {
     const spinner = startSpinner('Debating across providers...');
     try {
-        const { data } = await apiRequest('POST', '/v1/chat/completions', {
-            model: 'all', message: topic, function: 'debate'
-        });
+        const body = { message: topic, function: 'debate' };
+        if (model) body.model = model;
+        const { data } = await apiRequest('POST', '/v1/chat/completions', body);
         spinner.stop(green('✓ Debate complete'));
         formatResponse(data);
     } catch (e) {
@@ -438,12 +485,12 @@ async function cmdDebate(topic) {
     }
 }
 
-async function cmdAudit(code) {
+async function cmdAudit(code, model = null) {
     const spinner = startSpinner('Running security audit...');
     try {
-        const { data } = await apiRequest('POST', '/v1/chat/completions', {
-            model: 'claude', code, function: 'security_audit'
-        });
+        const body = { code, function: 'security_audit' };
+        if (model) body.model = model;
+        const { data } = await apiRequest('POST', '/v1/chat/completions', body);
         spinner.stop(green('✓ Audit complete'));
         formatResponse(data);
     } catch (e) {
@@ -451,12 +498,12 @@ async function cmdAudit(code) {
     }
 }
 
-async function cmdBrainstorm(topic) {
+async function cmdBrainstorm(topic, model = null) {
     const spinner = startSpinner('Brainstorming ideas...');
     try {
-        const { data } = await apiRequest('POST', '/v1/chat/completions', {
-            model: 'auto', message: topic, function: 'brainstorm'
-        });
+        const body = { message: topic, function: 'brainstorm' };
+        if (model) body.model = model;
+        const { data } = await apiRequest('POST', '/v1/chat/completions', body);
         spinner.stop(green('✓ Ideas generated'));
         formatResponse(data);
     } catch (e) {
@@ -464,10 +511,11 @@ async function cmdBrainstorm(topic) {
     }
 }
 
-async function cmdAnalyze(urlOrContent, question) {
+async function cmdAnalyze(urlOrContent, question, model = null) {
     const spinner = startSpinner('Analyzing...');
     try {
-        const body = { model: 'perplexity', function: 'analyze' };
+        const body = { function: 'analyze' };
+        if (model) body.model = model;
         if (urlOrContent.startsWith('http')) {
             body.url = urlOrContent;
         } else {
@@ -514,13 +562,14 @@ async function cmdNew(provider) {
     }
 }
 
-async function cmdFix(errorText, context, filePath = null) {
+async function cmdFix(errorText, context, filePath = null, model = null) {
     const fullMessage = context
         ? `Fix this error. Here's the error and context:\n\nError:\n\`\`\`\n${errorText}\n\`\`\`\n\n${context}`
         : `Fix this error. Explain what went wrong and provide the fix:\n\n\`\`\`\n${errorText}\n\`\`\``;
     const spinner = startSpinner('Analyzing error...');
     try {
-        const body = { model: 'auto', message: fullMessage };
+        const body = { message: fullMessage };
+        if (model) body.model = model;
         if (filePath) body.filePath = filePath;
         const { data } = await apiRequest('POST', '/v1/chat/completions', body);
         spinner.stop(green('✓ Fix found'));
@@ -657,7 +706,7 @@ async function showHelp() {
 
   ${hr('CONTEXT FLAGS')}
 
-  ${yellow('--file')} ${gray('<path>')}         ${dim('Include local file content.')}
+  ${yellow('--file')} ${gray('<path>')}         ${dim('Include local file content (repeat for several files).')}
                       ${gray('Text files are appended as prompt context.')}
                       ${gray('Binary/multimodal files (images/PDFs) are uploaded natively.')}
                       ${gray('Example:')} proxima ask ${isApi ? p1 : 'gemini'} "Describe" --file screenshot.png
@@ -683,8 +732,9 @@ ${info.providers.map(p => `    ${green(bullet)} ${bold(p)}${info.models[p] ? cya
 ` : ''}
   ${hr('ENVIRONMENT')}
 
+  ${magenta('PROXIMA_API_KEY')}     ${dim('API key, when one is set in Proxima (read from the app if unset)')}
   ${magenta('PROXIMA_HOST')}        ${dim('Override gateway host (default: 127.0.0.1)')}
-  ${magenta('PROXIMA_PORT')}        ${dim('Override gateway port (default: 3210)')}
+  ${magenta('PROXIMA_REST_PORT')}   ${dim('Override gateway port (default: found from the app, else 3210)')}
 `);
 }
 
@@ -697,7 +747,13 @@ function parseArgs(argv) {
         if (arg.startsWith('--')) {
             const key = arg.slice(2);
             const val = args[i + 1] && !args[i + 1].startsWith('-') ? args[++i] : true;
-            result.flags[key] = val;
+            if (key === 'file' && typeof val === 'string' && typeof result.flags.file === 'string') {
+                result.flags.file = [result.flags.file, val];
+            } else if (key === 'file' && typeof val === 'string' && Array.isArray(result.flags.file)) {
+                result.flags.file.push(val);
+            } else {
+                result.flags[key] = val;
+            }
         } else if (arg.startsWith('-') && arg.length === 2) {
             const shortMap = { m: 'model', l: 'lang', t: 'to', f: 'from' };
             const key = shortMap[arg[1]] || arg[1];
@@ -723,7 +779,13 @@ async function main() {
 
     if (flags.json) OUTPUT_JSON = true;
 
-    const stdinContent = await readStdin();
+    const NO_STDIN = new Set(['models', 'status', 'stats', 'new', 'reset', 'search', 'translate', 'debate',
+        'brainstorm', 'ideas', 'analyze', 'compare']);
+    const KNOWN = new Set([...NO_STDIN, 'ask', 'chat', 'code', 'audit', 'security', 'fix', 'error', 'help']);
+    const questionInArgs = positional.length > 0 || (!!command && !KNOWN.has(command));
+    const stdinContent = command && NO_STDIN.has(command)
+        ? ''
+        : await readStdin({ firstByteMs: questionInArgs ? 1500 : 30000 });
 
     if (!command || command === 'help' || flags.help) {
         if (stdinContent) {
@@ -734,34 +796,39 @@ async function main() {
         return;
     }
 
-    const fileContext = flags.file ? readFileContext(flags.file) : '';
+    const model = typeof flags.model === 'string' ? flags.model : null;
+    const files = [].concat(flags.file || []).filter((f) => typeof f === 'string' && f.length > 0);
+    const uploads = files.filter(isBinaryOrMultimodal);
+    const filePath = uploads.length > 0 ? path.resolve(uploads[0]) : null;
+    if (uploads.length > 1) console.error(yellow(`Only one image or PDF can be sent at a time; sending ${path.basename(uploads[0])}.`));
 
     switch (command) {
         case 'ask':
         case 'chat': {
-            let model = 'auto';
+            let askModel = 'auto';
             let message;
             if (positional.length >= 2) {
-                model = positional[0];
+                askModel = positional[0];
                 message = positional.slice(1).join(' ');
             } else if (positional.length === 1) {
                 message = positional[0];
             }
-            model = flags.model || model;
+            if (model) {
+                const keyMode = modelFor(askModel, model) !== modelFor(askModel, model, 'api') ? await fetchKeyMode() : 'session';
+                askModel = modelFor(askModel, model, keyMode);
+            }
             if (!message && !stdinContent) { usageError('Usage: proxima ask [model] "message"'); return; }
 
-            const fileStr = flags.file ? (Array.isArray(flags.file) ? flags.file[0] : flags.file) : null;
-            const filePath = fileStr && isBinaryOrMultimodal(fileStr) ? path.resolve(fileStr) : null;
-            const fullMsg = buildMessage(message, stdinContent, flags.file);
+            const fullMsg = buildMessage(message, stdinContent, files);
             const thinkingLevel = flags.thinking || flags['thinking-level'] || flags.reasoning_effort || flags['reasoning-effort'] || null;
-            await cmdAsk(model, fullMsg, filePath, thinkingLevel);
+            await cmdAsk(askModel, fullMsg, filePath, thinkingLevel);
             break;
         }
 
         case 'search': {
             const query = positional.join(' ');
             if (!query) { usageError('Usage: proxima search "query"'); return; }
-            await cmdSearch(query);
+            await cmdSearch(query, model);
             break;
         }
 
@@ -769,7 +836,7 @@ async function main() {
             const text = positional.join(' ');
             const to = flags.to;
             if (!text || !to) { usageError('Usage: proxima translate "text" --to Language'); return; }
-            await cmdTranslate(text, to, flags.from);
+            await cmdTranslate(text, to, flags.from, model);
             break;
         }
 
@@ -781,14 +848,14 @@ async function main() {
             const codeMsg = stdinContent && desc
                 ? `${desc}\n\n\`\`\`\n${stdinContent}\n\`\`\``
                 : codeInput;
-            await cmdCode(action, codeMsg, flags.lang || flags.language);
+            await cmdCode(action, codeMsg, flags.lang || flags.language, model);
             break;
         }
 
         case 'debate': {
             const topic = positional.join(' ');
             if (!topic) { usageError('Usage: proxima debate "topic"'); return; }
-            await cmdDebate(topic);
+            await cmdDebate(topic, model);
             break;
         }
 
@@ -796,7 +863,7 @@ async function main() {
         case 'security': {
             const code = stdinContent || positional.join(' ');
             if (!code) { usageError('Usage: proxima audit "code" or pipe: cat file.js | proxima audit'); return; }
-            await cmdAudit(code);
+            await cmdAudit(code, model);
             break;
         }
 
@@ -808,9 +875,8 @@ async function main() {
                 ? `${userDesc}\n\n\`\`\`\n${stdinContent}\n\`\`\``
                 : (userDesc || stdinContent);
             if (!errorText) { usageError('Usage: proxima fix "error" or pipe: command 2>&1 | proxima fix'); return; }
-            const fileStr = flags.file ? (Array.isArray(flags.file) ? flags.file[0] : flags.file) : null;
-            const filePath = fileStr && isBinaryOrMultimodal(fileStr) ? path.resolve(fileStr) : null;
-            await cmdFix(errorText, fileContext, filePath);
+            const fileContext = buildMessage('', '', files.filter((f) => !isBinaryOrMultimodal(f)));
+            await cmdFix(errorText, fileContext, filePath, model);
             break;
         }
 
@@ -818,14 +884,14 @@ async function main() {
         case 'ideas': {
             const topic = positional.join(' ');
             if (!topic) { usageError('Usage: proxima brainstorm "topic"'); return; }
-            await cmdBrainstorm(topic);
+            await cmdBrainstorm(topic, model);
             break;
         }
 
         case 'analyze': {
             const content = positional.join(' ');
             if (!content) { usageError('Usage: proxima analyze "url or text"'); return; }
-            await cmdAnalyze(content, flags.q || flags.question);
+            await cmdAnalyze(content, flags.q || flags.question, model);
             break;
         }
 
@@ -838,7 +904,7 @@ async function main() {
 
         case 'new':
         case 'reset':
-            await cmdNew(positional[0] || flags.model);
+            await cmdNew(positional[0] || model);
             break;
 
         case 'models':
@@ -855,11 +921,9 @@ async function main() {
 
         default: {
             const quickMessage = [rawCommand || command, ...positional].join(' ');
-            const fileStr = flags.file ? (Array.isArray(flags.file) ? flags.file[0] : flags.file) : null;
-            const filePath = fileStr && isBinaryOrMultimodal(fileStr) ? path.resolve(fileStr) : null;
-            const fullQuickMsg = buildMessage(quickMessage, stdinContent, flags.file);
+            const fullQuickMsg = buildMessage(quickMessage, stdinContent, files);
             const thinkingLevel = flags.thinking || flags['thinking-level'] || flags.reasoning_effort || flags['reasoning-effort'] || null;
-            await cmdAsk('auto', fullQuickMsg, filePath, thinkingLevel);
+            await cmdAsk(model || 'auto', fullQuickMsg, filePath, thinkingLevel);
             break;
         }
     }
@@ -875,6 +939,7 @@ if (require.main === module) {
 
 module.exports = {
     parseArgs,
+    modelFor,
     buildMessage,
     isBinaryOrMultimodal,
     readFileContext,
@@ -884,5 +949,6 @@ module.exports = {
     fail,
     usageError,
     resolveRestPort,
+    resolveApiKey,
     getApiBase,
 };

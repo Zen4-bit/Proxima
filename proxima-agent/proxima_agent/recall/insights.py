@@ -1,9 +1,6 @@
-"""Proxima — Insight Store.
-Extracts, updates, and retrieves cross-session user preferences and workspace facts.
-"""
+"""Fact store that persists across sessions."""
 from __future__ import annotations
 
-import json
 import os
 import re
 import sqlite3
@@ -20,7 +17,6 @@ INSIGHTS_DB_PATH = os.path.join(_BASE_DIR, "insights.db")
 
 _MAX_INSIGHTS = 200
 _RETRIEVE_LIMIT = 8
-_TRANSCRIPT_CAP = 3000
 
 
 def _connect() -> Optional[sqlite3.Connection]:
@@ -75,26 +71,26 @@ def _safe_close(conn: Optional[sqlite3.Connection]) -> None:
 class InsightStore:
     """Cross-session fact memory backed by local SQLite."""
 
-    def extract_and_save(
-        self,
-        messages: list[dict],
-        session_id: Optional[str],
-        client,
-        config: dict,
-    ) -> int:
-        """Extracts and saves facts from a conversation."""
-        if not config.get("insights_enabled", True):
-            return 0
+    def save(self, category: str, key: str, value: str) -> bool:
+        """Stores or updates one fact."""
+        return self._save_facts([{"category": category, "key": key, "value": value}], None) == 1
 
-        transcript = self._build_transcript(messages)
-        if not transcript or len(transcript) < 50:
+    def forget(self, key: str, category: Optional[str] = None) -> int:
+        """Deletes facts with this key; returns how many were removed."""
+        conn = _connect()
+        if not conn:
             return 0
-
-        facts = self._llm_extract(transcript, client, config)
-        if not facts:
+        try:
+            if category:
+                cur = conn.execute("DELETE FROM insights WHERE key=? AND category=?", (key, category))
+            else:
+                cur = conn.execute("DELETE FROM insights WHERE key=?", (key,))
+            conn.commit()
+            return cur.rowcount or 0
+        except Exception:
             return 0
-
-        return self._save_facts(facts, session_id)
+        finally:
+            _safe_close(conn)
 
     def get_relevant(
         self, query: str = "", limit: int = _RETRIEVE_LIMIT
@@ -167,78 +163,6 @@ class InsightStore:
             return False
         finally:
             _safe_close(conn)
-
-    def _build_transcript(self, messages: list[dict]) -> str:
-        """Constructs a compact transcript of user-assistant turns."""
-        parts: list[str] = []
-        char_count = 0
-        for msg in messages:
-            role = msg.get("role", "")
-            if role not in ("user", "assistant"):
-                continue
-            content = msg.get("content", "")
-            if not content:
-                continue
-            snippet = content[:400]
-            part = f"{role}: {snippet}"
-            if char_count + len(part) > _TRANSCRIPT_CAP:
-                break
-            parts.append(part)
-            char_count += len(part)
-        return "\n".join(parts)
-
-    def _llm_extract(
-        self, transcript: str, client, config: dict
-    ) -> list[dict]:
-        """Extracts lasting facts from conversation transcript via LLM."""
-        try:
-            response = client.chat.completions.create(
-                model=config.get("model", "auto"),
-                messages=[
-                    {
-                        "role": "user",
-                        "content": (
-                            "From this conversation, extract lasting facts about the user "
-                            "and their environment that would be useful in FUTURE conversations.\n\n"
-                            "Categories:\n"
-                            "- user_pref: language preference, communication style, habits\n"
-                            "- workspace: tech stack, project type, tools used\n"
-                            "- pattern: recurring approaches that work for this user\n\n"
-                            "Return ONLY a JSON array. Each item: "
-                            '{"category": "...", "key": "...", "value": "..."}\n'
-                            "Only include STABLE facts (won't change next conversation).\n"
-                            "Return [] if no lasting facts found.\n\n"
-                            f"{transcript}"
-                        ),
-                    }
-                ],
-                temperature=0.1,
-                max_tokens=400,
-            )
-            raw = (response.choices[0].message.content or "").strip()
-
-            if "```" in raw:
-                m = re.search(r"```(?:json)?\s*\n?([\s\S]*?)\n?\s*```", raw)
-                if m:
-                    raw = m.group(1).strip()
-
-            facts = json.loads(raw)
-            if not isinstance(facts, list):
-                return []
-
-            valid: list[dict] = []
-            for f in facts:
-                if (
-                    isinstance(f, dict)
-                    and f.get("category")
-                    and f.get("key")
-                    and f.get("value")
-                ):
-                    valid.append(f)
-            return valid[:20]
-
-        except Exception:
-            return []
 
     def _save_facts(
         self, facts: list[dict], session_id: Optional[str]

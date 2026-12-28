@@ -32,7 +32,7 @@ const TASK_PATTERNS = {
     'code-review': /\b(review|audit|check|inspect|lint|quality)\b.*\b(code|function|class|module)\b/i,
     'code-gen': /\b(write|create|generate|build|implement|make|code)\b.*\b(function|class|component|api|app|script|code|program)\b/i,
     'security': /\b(security|vulnerability|exploit|injection|xss|csrf|auth|penetration|hack)\b/i,
-    'web-search': /\b(search|find|latest|current|today|news|recent|2024|2025|2026)\b/i,
+    'web-search': /\b(search|find|latest|current|today|news|recent)\b/i,
     'research': /\b(research|compare|analyze|study|investigate|explore|deep.?dive)\b/i,
     'creative': /\b(write|story|poem|creative|imagine|brainstorm|idea|blog|article)\b/i,
     'explanation': /\b(explain|what is|how does|why|teach|understand|learn|eli5)\b/i,
@@ -43,6 +43,14 @@ const TASK_PATTERNS = {
     'fact-check': /\b(verify|fact.?check|is it true|confirm|accurate)\b/i,
     'refactoring': /\b(refactor|improve|optimize|clean.?up|simplify|modernize)\b/i,
 };
+
+function mentionsRecentYear(message, now = new Date()) {
+    const from = now.getFullYear() - 1;
+    for (const m of String(message || '').matchAll(/\b(20\d{2})\b/g)) {
+        if (Number(m[1]) >= from) return true;
+    }
+    return false;
+}
 
 class SmartRouter {
     constructor() {
@@ -98,6 +106,9 @@ class SmartRouter {
             if (pattern.test(message)) {
                 detected.push(type);
             }
+        }
+        if (!detected.includes('web-search') && mentionsRecentYear(message)) {
+            detected.push('web-search');
         }
         return detected.length > 0 ? detected : ['general'];
     }
@@ -238,4 +249,4 @@ class SmartRouter {
     }
 }
 
-export { SmartRouter, PROVIDER_PROFILES, TASK_PATTERNS };
+export { SmartRouter, PROVIDER_PROFILES, TASK_PATTERNS, mentionsRecentYear };

@@ -4,22 +4,20 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proxima-agent"
-version = "5.5.0"
-description = "AI Agent powered by Proxima — dynamic Python execution with full computer access"
-requires-python = ">=3.10"
+version = "6.0.0"
+description = "Proxima Agent — lets AI apps work on your computer through a personal MCP link"
+requires-python = ">=3.11"
 dependencies = [
-    "openai>=1.0.0",
-    "rich>=13.0.0",
+    "mcp>=2.4,<3",
+    "uvicorn>=0.31.1",
+    "cryptography>=42.0",
+    "pydantic>=2.12",
     "pyautogui>=0.9.54",
     "pillow>=10.0.0",
     "requests>=2.28.0",
     "pytesseract>=0.3.10",
     "pywinauto>=0.6.8; sys_platform == 'win32'",
     "comtypes>=1.2.0; sys_platform == 'win32'",
-    "fastapi>=0.100.0",
-    "uvicorn>=0.20.0",
-    "httpx>=0.24.0",
-    "websockets>=12.0",
 ]
 
 [project.scripts]
@@ -27,3 +25,6 @@ proxima-agent = "proxima_agent.cli:_safe_main"
 
 [tool.setuptools.packages.find]
 include = ["proxima_agent", "proxima_agent.*"]
+
+[tool.setuptools.package-data]
+proxima_agent = ["tools/coding/*.cjs", "tools/coding/vendor/*"]

@@ -7,6 +7,8 @@
     var TIMEOUT = 360000;
     let _orgId = null;
     let _convId = null;
+    var _activeController = null;
+    var _userAborted = false;
 
     var _currentSessionId = null;
     var _sessions = {};
@@ -94,6 +96,30 @@
         var decoder = new TextDecoder();
         var fullText = '';
         var buffer = '';
+        var finished = false;
+        var streamError = null;
+
+        function handle(data) {
+            if (data === '[DONE]') { finished = true; return; }
+            var parsed;
+            try { parsed = JSON.parse(data); } catch (e) { return; }
+            if (!parsed || typeof parsed !== 'object') return;
+            if (parsed.type === 'error' || (parsed.error && !parsed.type)) {
+                var err = parsed.error || {};
+                streamError = (err.message || err.type || 'Claude reported an error') + '';
+                return;
+            }
+            if (parsed.type === 'content_block_delta' && parsed.delta && parsed.delta.type === 'text_delta') {
+                fullText += parsed.delta.text;
+            }
+            if (parsed.completion) {
+                fullText += parsed.completion;
+            }
+            if (parsed.type === 'message_stop' || parsed.stop_reason ||
+                (parsed.type === 'message_delta' && parsed.delta && parsed.delta.stop_reason)) {
+                finished = true;
+            }
+        }
 
         try {
             while (true) {
@@ -105,29 +131,29 @@
                 buffer = lines.pop() || '';
 
                 for (var i = 0; i < lines.length; i++) {
-                    var line = lines[i];
-                    if (!line.startsWith('data: ')) continue;
-                    var data = line.slice(6).trim();
-                    if (!data) continue;
-
-                    try {
-                        var parsed = JSON.parse(data);
-                        if (parsed.type === 'content_block_delta' && parsed.delta && parsed.delta.type === 'text_delta') {
-                            fullText += parsed.delta.text;
-                        }
-                        if (parsed.completion) {
-                            fullText += parsed.completion;
-                        }
-                    } catch (e) { }
+                    var line = lines[i].replace(/\r$/, '');
+                    if (!line.startsWith('data:')) continue;
+                    var data = line.slice(5).trim();
+                    if (data) handle(data);
                 }
+                if (streamError) break;
             }
+            var rest = buffer.replace(/\r$/, '');
+            if (!streamError && rest.startsWith('data:') && rest.slice(5).trim()) handle(rest.slice(5).trim());
         } finally {
             try { reader.releaseLock(); } catch (e) { }
+        }
+        if (streamError) {
+            if (/overloaded|rate.?limit/i.test(streamError)) throw new Error('Claude is busy right now (' + streamError + ')');
+            throw new Error('Claude stopped with an error: ' + streamError);
+        }
+        if (!finished) {
+            throw new Error('Claude stopped before finishing the answer (the connection was cut)');
         }
         return fullText;
     }
 
-    async function uploadFileToClaude(fileBase64, filename, mimeType) {
+    async function uploadFileToClaude(fileBase64, filename, mimeType, sessionId) {
         var bytes;
         try {
             var binaryString = atob(fileBase64);
@@ -139,9 +165,11 @@
             throw new Error('Failed to decode base64 file data: ' + e.message);
         }
 
+        activateSession(sessionId);
         var orgId = await _getOrgId();
         if (!_convId) {
             _convId = await _createConversation(orgId, 'Upload: ' + filename);
+            saveSession(sessionId);
         }
 
         var formData = new FormData();
@@ -167,6 +195,7 @@
     }
 
     async function send(message, engine, attachments, sessionId) {
+        _userAborted = false;
         activateSession(sessionId);
 
         var orgId = await _getOrgId();
@@ -178,9 +207,12 @@
             console.log('[Proxima Claude] Continuing conversation:', _convId);
         }
 
+        var timeoutId = null;
+        var retryTimeoutId = null;
         try {
             var controller = new AbortController();
-            var timeoutId = setTimeout(function () { controller.abort(); }, TIMEOUT);
+            _activeController = controller;
+            timeoutId = setTimeout(function () { controller.abort(); }, TIMEOUT);
 
             var res = await fetch('/api/organizations/' + orgId + '/chat_conversations/' + _convId + '/completion', {
                 method: 'POST',
@@ -208,7 +240,8 @@
                     _convId = await _createConversation(orgId, message);
 
                     var retryController = new AbortController();
-                    var retryTimeoutId = setTimeout(function () { retryController.abort(); }, TIMEOUT);
+                    _activeController = retryController;
+                    retryTimeoutId = setTimeout(function () { retryController.abort(); }, TIMEOUT);
 
                     res = await fetch('/api/organizations/' + orgId + '/chat_conversations/' + _convId + '/completion', {
                         method: 'POST',
@@ -251,23 +284,43 @@
             if (e.message && (e.message.includes('404') || e.message.includes('410'))) {
                 _convId = null;
             }
+            if (e && e.name === 'AbortError') {
+                throw new Error(_userAborted ? 'Request cancelled by user' : 'Claude did not answer in time (timed out)');
+            }
             throw e;
+        } finally {
+            clearTimeout(timeoutId);
+            clearTimeout(retryTimeoutId);
+            _activeController = null;
         }
     }
 
+    function abort() {
+        var c = _activeController;
+        _activeController = null;
+        if (c) {
+            _userAborted = true;
+            try { c.abort(); } catch (e) { }
+            return true;
+        }
+        return false;
+    }
+
     function newConversation(sessionId) {
-        var sessionsToDelete = sessionId ? [sessionId] : ['default', 'mcp-session', _currentSessionId].filter(Boolean);
+        var sessionsToDelete = sessionId ? [sessionId] : ['default', 'mcp-session'];
         for (var s = 0; s < sessionsToDelete.length; s++) {
             delete _sessions[sessionsToDelete[s]];
         }
-        _convId = null;
-        _currentSessionId = null;
+        if (!_currentSessionId || sessionsToDelete.indexOf(_currentSessionId) !== -1) {
+            _convId = null;
+            _currentSessionId = null;
+        }
         try {
             localStorage.setItem('proxima_claude_sessions', JSON.stringify(_sessions));
         } catch (e) { }
         console.log('[Proxima Claude] Conversation reset:', sessionId || 'default & mcp');
     }
 
-    window.__proximaClaude = { send: send, newConversation: newConversation, uploadFileToClaude: uploadFileToClaude };
+    window.__proximaClaude = { send: send, abort: abort, newConversation: newConversation, uploadFileToClaude: uploadFileToClaude };
     console.log('[Proxima] Claude engine loaded');
 })();

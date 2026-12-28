@@ -118,12 +118,12 @@ async function runChecks(pythonStatus = null) {
 
     if (pythonStatus) {
         checks.push({
-            name: 'Python 3.10+',
+            name: 'Python 3.11+',
             required: true,
             present: pythonStatus.status === 'ready',
             path: pythonStatus.pythonPath || null,
-            feature: 'AI agent (CLI, Web UI, computer-use tools)',
-            installHint: 'Install Python 3.10+ from https://python.org and restart Proxima.',
+            feature: 'Proxima Agent (tools for AI apps on this PC)',
+            installHint: 'Install Python 3.11+ from https://python.org and restart Proxima.',
             detail: pythonStatus.message || '',
         });
     }

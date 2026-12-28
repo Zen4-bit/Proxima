@@ -8,15 +8,34 @@ import fnmatch
 from pathlib import Path
 from datetime import datetime
 
-from .file_ops import _atomic_write
+from . import file_ops
+
+
+def _is_binary(raw: bytes) -> bool:
+    head = raw[:8192]
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return False  # UTF-16 / UTF-32 text
+    return b"\x00" in head
+
+
+def _read_lines(fpath):
+    """A text file's lines (any common encoding); None for binary files."""
+    with open(fpath, "rb") as f:
+        raw = f.read()
+    if _is_binary(raw):
+        return None
+    text = file_ops.decode_bytes(raw)[0]
+    return text.replace("\r\n", "\n").replace("\r", "\n").splitlines(keepends=True)
 
 
 def search_text(query, path=".", regex=False, context=2, max_results=50, include=None, exclude=None):
-    """Searches for text or regex patterns across files."""
+    """Searches for text or regex patterns across files (or in one file)."""
     path = str(Path(path).resolve())
     results = []
     exclude = exclude or ["node_modules", ".git", "__pycache__", ".venv", "venv", "dist", "build"]
-    
+    if not query:
+        return "✗ Give some text to search for."
+
     if regex:
         try:
             pattern = re.compile(query, re.IGNORECASE)
@@ -24,31 +43,40 @@ def search_text(query, path=".", regex=False, context=2, max_results=50, include
             return f"✗ Invalid regex '{query}': {e}"
     else:
         pattern = None
-    
+
     def should_exclude(filepath):
-        parts = set(Path(filepath).parts)
+        # Excluded names match only below the search root, not in the root's own path.
+        parts = set(Path(os.path.relpath(filepath, path)).parts[:-1])
         return any(ex in parts for ex in exclude)
-    
+
     def matches(line):
         if regex:
             return pattern.search(line)
         return query.lower() in line.lower()
-    
-    for root, dirs, files in os.walk(path):
+
+    if os.path.isfile(path):
+        walk = [(os.path.dirname(path), [], [os.path.basename(path)])]
+        base_dir = os.path.dirname(path)
+    else:
+        walk = os.walk(path)
+        base_dir = path
+
+    for root, dirs, files in walk:
         dirs[:] = [d for d in dirs if d not in exclude]
-        
+
         for fname in files:
             if include and not any(fnmatch.fnmatch(fname, pat) for pat in (include if isinstance(include, list) else [include])):
                 continue
-            
+
             fpath = os.path.join(root, fname)
-            if should_exclude(fpath):
+            if base_dir == path and should_exclude(fpath):
                 continue
-            
+
             try:
-                with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-                    lines = f.readlines()
-                
+                lines = _read_lines(fpath)
+                if lines is None:
+                    continue
+
                 for i, line in enumerate(lines):
                     if matches(line):
                         start = max(0, i - context)
@@ -58,14 +86,14 @@ def search_text(query, path=".", regex=False, context=2, max_results=50, include
                             marker = "→" if j == i else " "
                             ctx += f"  {marker} {j+1:4d} | {lines[j]}"
                         
-                        rel = os.path.relpath(fpath, path)
+                        rel = os.path.relpath(fpath, base_dir)
                         results.append(f"\n{rel}:{i+1}\n{ctx}")
                         
                         if len(results) >= max_results:
                             return f"Found {len(results)}+ matches:\n" + "".join(results) + f"\n... (capped at {max_results})"
-            except (UnicodeDecodeError, PermissionError, IsADirectoryError):
+            except (UnicodeDecodeError, OSError):
                 continue
-    
+
     if not results:
         return f"No matches for '{query}' in {path}"
     return f"Found {len(results)} matches:\n" + "".join(results)
@@ -84,17 +112,28 @@ def find_replace(query, replacement, path=".", include=None, regex=False, dry_ru
                     ".mov", ".avi", ".wav", ".db", ".sqlite", ".lock"}
     results = []
     total = 0
+    if not query:
+        return "✗ The text to replace is empty. Give the exact text (or pattern) to find."
 
     if regex:
         try:
             compiled = re.compile(query)
         except re.error as e:
             return f"✗ Invalid regex '{query}': {e}"
+        if compiled.search("") is not None:
+            return ("✗ This pattern can match empty text, so the replacement would be inserted "
+                    "between every character. Make the pattern match at least one character.")
     else:
         compiled = None
 
+    if os.path.isfile(path):
+        walk = [(os.path.dirname(path), [], [os.path.basename(path)])]
+        path = os.path.dirname(path)
+    else:
+        walk = os.walk(path)
+
     pending = []
-    for root, dirs, files in os.walk(path):
+    for root, dirs, files in walk:
         dirs[:] = [d for d in dirs if d not in exclude]
         for fname in files:
             if include and not any(fnmatch.fnmatch(fname, pat) for pat in (include if isinstance(include, list) else [include])):
@@ -103,9 +142,13 @@ def find_replace(query, replacement, path=".", include=None, regex=False, dry_ru
                 continue
             fpath = os.path.join(root, fname)
             try:
-                with open(fpath, "r", encoding="utf-8", errors="strict", newline="") as f:
-                    content = f.read()
-            except (UnicodeDecodeError, PermissionError, OSError):
+                with open(fpath, "rb") as f:
+                    raw = f.read()
+                if _is_binary(raw):
+                    continue
+                info = file_ops._load(fpath)
+                content = info.text
+            except (UnicodeDecodeError, OSError):
                 continue
             try:
                 if regex:
@@ -116,14 +159,14 @@ def find_replace(query, replacement, path=".", include=None, regex=False, dry_ru
             except re.error as e:
                 return f"✗ Invalid regex replacement for '{query}': {e}"
             if n > 0:
-                pending.append((fpath, new_content, n))
+                pending.append((fpath, new_content, n, info))
                 total += n
 
     if not pending:
         return f"No matches for '{query}'"
 
     if dry_run:
-        for fpath, _new_content, n in pending:
+        for fpath, _new_content, n, _info in pending:
             results.append(f"~ {os.path.relpath(fpath, path)}: {n} replacements (would apply)")
         header = (
             f"DRY RUN — pass dry_run=False to apply. "
@@ -138,12 +181,16 @@ def find_replace(query, replacement, path=".", include=None, regex=False, dry_ru
             f"and try again. No files were changed."
         )
 
-    for fpath, new_content, n in pending:
+    failed = []
+    for fpath, new_content, n, info in pending:
+        rel = os.path.relpath(fpath, path)
         try:
-            _atomic_write(fpath, new_content)
-            results.append(f"✓ {os.path.relpath(fpath, path)}: {n} replacements")
-        except (UnicodeDecodeError, PermissionError, OSError):
-            continue
+            with file_ops._file_lock(fpath):
+                note = file_ops._save(fpath, info, new_content)
+            results.append(f"✓ {rel}: {n} replacements{note}")
+        except (file_ops.FileTextError, OSError) as e:
+            failed.append(f"✗ {rel}: not changed ({e})")
+    results.extend(failed)
 
     if not results:
         return f"No matches for '{query}'"

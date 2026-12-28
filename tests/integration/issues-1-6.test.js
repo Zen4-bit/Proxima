@@ -5,7 +5,6 @@ import net from 'node:net';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { spawn } from 'node:child_process';
 import { WebSocket } from 'ws';
 
 import { createRequire } from 'node:module';
@@ -14,8 +13,6 @@ const require = createRequire(import.meta.url);
 const pythonEnv = require('../../electron/python-env.cjs');
 const restApi = require('../../electron/api/rest-api.cjs');
 const {
-    getPythonExecutable,
-    waitForAgentReadiness,
     getRestPortFilePath,
     getUserDataPath,
     isAllowedOrigin,
@@ -62,24 +59,6 @@ test('Issue 1: resolveInterpreter rejects broken virtual environments', () => {
         }
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-});
-
-test('Issue 1: waitForAgentReadiness handles early child exit and timeouts correctly', async () => {
-    const failingChild = spawn(process.execPath, ['-e', 'process.exit(42)']);
-    await assert.rejects(
-        () => waitForAgentReadiness(failingChild, 3000, 59999),
-        /exited early with code 42/
-    );
-
-    const stalledChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)']);
-    try {
-        await assert.rejects(
-            () => waitForAgentReadiness(stalledChild, 400, 59998),
-            /timed out/
-        );
-    } finally {
-        stalledChild.kill('SIGKILL');
     }
 });
 
@@ -197,8 +176,8 @@ test('Issue 4: Origin verification permits self and approved frontend origins an
     assert.equal(isAllowedOrigin(mockReq(null, 3210)), true);
     assert.equal(isAllowedOrigin(mockReq('http://localhost:3210', 3210)), true);
     assert.equal(isAllowedOrigin(mockReq('http://127.0.0.1:3210', 3210)), true);
-    assert.equal(isAllowedOrigin(mockReq('http://localhost:8500', 3210)), true);
-    assert.equal(isAllowedOrigin(mockReq('http://127.0.0.1:8500', 3210)), true);
+    assert.equal(isAllowedOrigin(mockReq('http://localhost:8500', 3210)), false);
+    assert.equal(isAllowedOrigin(mockReq('http://127.0.0.1:8500', 3210)), false);
 
     const prevAllowed = process.env.PROXIMA_ALLOWED_ORIGINS;
     process.env.PROXIMA_ALLOWED_ORIGINS = 'http://localhost:3000, 3001';
@@ -219,8 +198,6 @@ test('Issue 4: Origin verification permits self and approved frontend origins an
 
 test('Issue 5: DELETE routes handle trailing slashes, url-encoding, and reject empty identifiers', async () => {
     let deletedKey = null;
-    let deletedRecall = null;
-    let deletedSkill = null;
 
     const mockRes = () => {
         const res = {
@@ -244,14 +221,6 @@ test('Issue 5: DELETE routes handle trailing slashes, url-encoding, and reject e
                 removeKey: (p) => { deletedKey = p; },
                 isEnabled: () => true,
             },
-            brain: {
-                recall: {
-                    remove: (k) => { deletedRecall = k; return { success: true, key: k }; },
-                },
-                skills: {
-                    remove: (n) => { deletedSkill = n; return { success: true, name: n }; },
-                },
-            },
         },
     });
 
@@ -267,47 +236,19 @@ test('Issue 5: DELETE routes handle trailing slashes, url-encoding, and reject e
     assert.equal(res.statusCode, 200);
     assert.equal(deletedKey, 'openai', 'Trailing slash must identify same provider "openai"');
 
+    deletedKey = null;
+    res = mockRes();
+    await handle('DELETE', '/v1/byok/keys/my%20provider/', {}, res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(deletedKey, 'my provider');
+
     res = mockRes();
     await handle('DELETE', '/v1/byok/keys/', {}, res);
     assert.equal(res.statusCode, 400);
 
-    deletedRecall = null;
     res = mockRes();
-    await handle('DELETE', '/v1/brain/recall/my-fact', {}, res);
-    assert.equal(res.statusCode, 200);
-    assert.equal(deletedRecall, 'my-fact');
-
-    deletedRecall = null;
-    res = mockRes();
-    await handle('DELETE', '/v1/brain/recall/my-fact/', {}, res);
-    assert.equal(res.statusCode, 200);
-    assert.equal(deletedRecall, 'my-fact');
-
-    deletedRecall = null;
-    res = mockRes();
-    await handle('DELETE', '/v1/brain/recall/encoded%20fact/', {}, res);
-    assert.equal(res.statusCode, 200);
-    assert.equal(deletedRecall, 'encoded fact');
-
-    res = mockRes();
-    await handle('DELETE', '/v1/brain/recall/', {}, res);
-    assert.equal(res.statusCode, 400);
-
-    deletedSkill = null;
-    res = mockRes();
-    await handle('DELETE', '/v1/brain/skills/python-helper', {}, res);
-    assert.equal(res.statusCode, 200);
-    assert.equal(deletedSkill, 'python-helper');
-
-    deletedSkill = null;
-    res = mockRes();
-    await handle('DELETE', '/v1/brain/skills/python-helper/', {}, res);
-    assert.equal(res.statusCode, 200);
-    assert.equal(deletedSkill, 'python-helper');
-
-    res = mockRes();
-    await handle('DELETE', '/v1/brain/skills/', {}, res);
-    assert.equal(res.statusCode, 400);
+    await handle('DELETE', '/v1/byok/keys/%E0%A4', {}, res);
+    assert.equal(res.statusCode, 400, 'a broken percent-encoding is a 400, not a crash');
 });
 
 test('Issue 6: IPCClient cleans up pending requests and socket on disconnect, and reconnects on subsequent requests', async () => {

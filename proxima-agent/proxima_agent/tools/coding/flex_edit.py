@@ -21,7 +21,7 @@ def find_and_replace_flexible(
     new: str,
     all_occurrences: bool = False,
 ) -> Tuple[str, int, Optional[str], Optional[str]]:
-    """Performs resilient text replacement on code snippets."""
+    """Replaces `old`, tolerating only whitespace, indentation, escape and quote-style differences."""
     if not old:
         return text, 0, None, "search text is empty"
     if old == new:
@@ -35,8 +35,6 @@ def find_and_replace_flexible(
         ("escape_decode", _match_escape_decode),
         ("edge_trim", _match_edge_trim),
         ("unicode_fold", _match_unicode_fold),
-        ("block_anchor", _match_block_anchor),
-        ("line_similar", _match_line_similar),
     ]
 
     for method, matcher in ladder:
@@ -149,7 +147,7 @@ def _match_unicode_fold(text: str, pattern: str) -> List[Span]:
 
 
 def _match_block_anchor(text: str, pattern: str) -> List[Span]:
-    """Anchor-based middle similarity matcher."""
+    """Anchor-based middle similarity matcher (used for hints only)."""
     folded_pat = _fold_unicode(pattern)
     pat_lines = folded_pat.split("\n")
     if len(pat_lines) < 2:
@@ -183,7 +181,7 @@ def _match_block_anchor(text: str, pattern: str) -> List[Span]:
 
 
 def _match_line_similar(text: str, pattern: str) -> List[Span]:
-    """Line-by-line fuzzy similarity matcher."""
+    """Line-by-line fuzzy similarity matcher (used for hints only)."""
     pat_lines = pattern.split("\n")
     if not pat_lines:
         return []

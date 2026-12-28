@@ -1,45 +1,43 @@
 // Proxima — BYOK Model Mappings.
-// Translates provider names to API model identifiers, endpoints, and token limits.
 
 'use strict';
 
 const FALLBACK_MODELS = Object.freeze({
-    chatgpt:    ['chatgpt'],
-    claude:     ['claude'],
-    gemini:     ['gemini'],
-    perplexity: ['perplexity'],
+    chatgpt:    ['gpt-4o-mini', 'gpt-4o'],
+    claude:     ['claude-sonnet-4-5', 'claude-3-7-sonnet-latest'],
+    gemini:     ['gemini-2.5-flash', 'gemini-2.0-flash'],
+    perplexity: ['sonar', 'sonar-pro'],
     deepseek:   ['deepseek-chat'],
     groq:       ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant'],
-    xai:        ['grok-2-1212', 'grok-beta'],
-    openrouter: ['auto'],
+    xai:        ['grok-3-mini', 'grok-2-1212'],
+    openrouter: ['openrouter/auto'],
     together:   ['meta-llama/Llama-3.3-70B-Instruct-Turbo'],
     fireworks:  ['accounts/fireworks/models/llama-v3p1-70b-instruct'],
     mistral:    ['mistral-large-latest', 'mistral-small-latest'],
     nvidia:     ['meta/llama-3.3-70b-instruct'],
 });
 
-const DEFAULT_MODELS = Object.freeze({
-    chatgpt:    FALLBACK_MODELS.chatgpt[0],
-    claude:     FALLBACK_MODELS.claude[0],
-    gemini:     FALLBACK_MODELS.gemini[0],
-    perplexity: FALLBACK_MODELS.perplexity[0],
-    deepseek:   FALLBACK_MODELS.deepseek[0],
-    groq:       FALLBACK_MODELS.groq[0],
-    xai:        FALLBACK_MODELS.xai[0],
-    openrouter: FALLBACK_MODELS.openrouter[0],
-    together:   FALLBACK_MODELS.together[0],
-    fireworks:  FALLBACK_MODELS.fireworks[0],
-    mistral:    FALLBACK_MODELS.mistral[0],
-    nvidia:     FALLBACK_MODELS.nvidia[0],
+const DEFAULT_MODELS = Object.freeze(Object.fromEntries(
+    Object.entries(FALLBACK_MODELS).map(([provider, list]) => [provider, list[0]]),
+));
+
+const GEMINI_ENGINE_FAMILY = Object.freeze({
+    auto:   'flash',
+    flash:  'flash',
+    latest: 'flash-lite',
+    pro:    'pro',
+    argon:  'pro',
 });
 
-const GEMINI_ENGINES = Object.freeze({
-    'auto':    'gemini',
-    'pro':     'gemini-pro',
-    'latest':  'gemini',
-    'flash':   'gemini-flash',
-    'argon':   'gemini-argon',
+const GEMINI_FAMILY_DEFAULTS = Object.freeze({
+    'flash':      ['gemini-2.5-flash', 'gemini-2.0-flash'],
+    'flash-lite': ['gemini-2.5-flash-lite', 'gemini-2.0-flash-lite'],
+    'pro':        ['gemini-2.5-pro'],
 });
+
+const GEMINI_ENGINES = Object.freeze(Object.fromEntries(
+    Object.entries(GEMINI_ENGINE_FAMILY).map(([engine, family]) => [engine, GEMINI_FAMILY_DEFAULTS[family][0]]),
+));
 
 const API_ENDPOINTS = Object.freeze({
     chatgpt:    'https://api.openai.com/v1/chat/completions',
@@ -73,11 +71,21 @@ const MAX_TOKENS = Object.freeze({
     nvidia:     4096,
 });
 
+const AUTO_NAMES = new Set(['', 'auto', 'default']);
+
+function isAutoModel(provider, modelId) {
+    if (modelId == null) return true;
+    const id = String(modelId).trim().toLowerCase();
+    return AUTO_NAMES.has(id) || id === String(provider || '').toLowerCase();
+}
+
+function geminiFamily(engine) {
+    return GEMINI_ENGINE_FAMILY[String(engine || 'auto').toLowerCase()] || 'flash';
+}
+
 function resolveModel(provider, engine = null, modelId = null) {
-    if (modelId && typeof modelId === 'string' && modelId !== 'auto' && modelId !== 'default') {
-        if (isModelEnabled(provider, modelId)) {
-            return modelId;
-        }
+    if (!isAutoModel(provider, modelId) && isModelEnabled(provider, modelId)) {
+        return modelId;
     }
 
     if (provider === 'gemini' && engine && GEMINI_ENGINES[engine]) {
@@ -87,28 +95,68 @@ function resolveModel(provider, engine = null, modelId = null) {
     try {
         const keys = require('./keys.cjs');
         const userModel = keys.getSelectedModel(provider);
-        if (userModel && userModel !== 'auto' && userModel !== 'default') return userModel;
+        if (!isAutoModel(provider, userModel)) return userModel;
     } catch { }
 
     if (DEFAULT_MODELS[provider]) {
         return DEFAULT_MODELS[provider];
     }
 
-    try {
-        const keys = require('./keys.cjs');
-        const store = keys._readStore ? keys._readStore() : {};
-        const entry = store[provider];
-        if (entry && entry.selectedModel && entry.selectedModel !== 'auto' && entry.selectedModel !== 'default') return entry.selectedModel;
-    } catch { }
-
     return provider;
 }
 
-function getFallbackModels(provider) {
+function getFallbackModels(provider, engine = null) {
+    if (provider === 'gemini') {
+        return [...GEMINI_FAMILY_DEFAULTS[geminiFamily(engine)]];
+    }
     if (FALLBACK_MODELS[provider]) {
         return [...FALLBACK_MODELS[provider]];
     }
     return [provider];
+}
+
+const NOT_CHAT = /(audio|realtime|transcribe|tts|speech|image|dall-e|embed|moderation|whisper|search|instruct|davinci|babbage|codex|computer-use|deep-research|live|vision-preview|guard)/i;
+
+function _version(id, rx) {
+    const m = id.match(rx);
+    return m ? parseFloat(m[1]) : -1;
+}
+
+/** Ranks live model ids for "Auto": chat models only, newest first. */
+function pickAutoModels(provider, ids, engine = null, limit = 3) {
+    const list = (ids || []).filter((id) => typeof id === 'string' && id && !NOT_CHAT.test(id));
+    let ranked = [];
+
+    if (provider === 'chatgpt') {
+        ranked = list
+            .filter((id) => /^gpt-\d+(\.\d+)?o?(-mini)?$/i.test(id))
+            .sort((a, b) => {
+                const v = _version(b, /^gpt-(\d+(?:\.\d+)?)/i) - _version(a, /^gpt-(\d+(?:\.\d+)?)/i);
+                if (v !== 0) return v;
+                return Number(/-mini$/i.test(a)) - Number(/-mini$/i.test(b));
+            });
+    } else if (provider === 'claude') {
+        const score = (id) => {
+            const fam = (id.match(/(opus|sonnet|haiku)/i) || [])[1] || '';
+            const modern = id.match(/^claude-(?:opus|sonnet|haiku)-(\d+)(?:-(\d))?(?:-|$)/i);
+            const legacy = id.match(/^claude-(\d)-(\d)?-?(?:opus|sonnet|haiku)/i);
+            let ver = -1;
+            if (modern) ver = parseFloat(`${modern[1]}.${modern[2] || 0}`);
+            else if (legacy) ver = parseFloat(`${legacy[1]}.${legacy[2] || 0}`);
+            const famWeight = { sonnet: 0.03, opus: 0.02, haiku: 0.01 }[fam.toLowerCase()] || 0;
+            return ver + famWeight;
+        };
+        ranked = list.filter((id) => /^claude-/i.test(id)).sort((a, b) => score(b) - score(a));
+    } else if (provider === 'gemini') {
+        const family = geminiFamily(engine);
+        const rx = family === 'flash-lite'
+            ? /^gemini-(\d+(?:\.\d+)?)-flash-lite$/i
+            : new RegExp(`^gemini-(\\d+(?:\\.\\d+)?)-${family}$`, 'i');
+        ranked = list.filter((id) => rx.test(id)).sort((a, b) => _version(b, rx) - _version(a, rx));
+    } else {
+        ranked = list;
+    }
+    return ranked.slice(0, limit);
 }
 
 function getEnabledModels(provider) {
@@ -150,13 +198,16 @@ function getEndpoint(provider, customEndpoint = null) {
 
 module.exports = {
     DEFAULT_MODELS,
+    FALLBACK_MODELS,
     GEMINI_ENGINES,
     API_ENDPOINTS,
     ANTHROPIC_VERSION,
     MAX_TOKENS,
+    isAutoModel,
     resolveModel,
     getEndpoint,
     getFallbackModels,
+    pickAutoModels,
     getEnabledModels,
     isModelEnabled,
 };

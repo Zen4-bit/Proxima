@@ -74,7 +74,7 @@ def _find_chrome() -> str:
         try:
             result = subprocess.run(
                 ["mdfind", "kMDItemCFBundleIdentifier == 'com.google.Chrome'"],
-                capture_output=True, text=True, timeout=5
+                capture_output=True, text=True, errors="replace", timeout=5
             )
             for line in result.stdout.strip().split("\n"):
                 chrome_path = os.path.join(line.strip(), "Contents", "MacOS", "Google Chrome")
@@ -170,7 +170,7 @@ def _pids_on_cdp_port() -> list:
     try:
         if _OS == "Windows":
             result = subprocess.run(
-                ["netstat", "-ano"], capture_output=True, text=True, timeout=5
+                ["netstat", "-ano"], capture_output=True, text=True, errors="replace", timeout=5
             )
             for line in result.stdout.splitlines():
                 if f":{CDP_PORT}" in line and "LISTENING" in line:
@@ -181,7 +181,7 @@ def _pids_on_cdp_port() -> list:
             # -t = terse (one PID per line); arg list, no shell.
             result = subprocess.run(
                 ["lsof", "-ti", f"tcp:{CDP_PORT}"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, errors="replace", timeout=5,
             )
             for tok in result.stdout.split():
                 tok = tok.strip()
@@ -280,6 +280,7 @@ class _WS:
         self._messages = deque()        # fully-parsed JSON messages, FIFO
         self._frag = bytearray()        # reassembly buffer for FIN=0 fragments
         self._fragmenting = False       # are we mid-way through a fragmented msg?
+        self.closed = False             # connection ended or close() was called
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.settimeout(15)
         try:
@@ -453,22 +454,127 @@ class _WS:
         """
         if self._messages:
             return self._messages.popleft()
+        if self.closed:
+            return None
         try:
             while not self._messages:
                 chunk = self._sock.recv(65536)
                 if not chunk:
-                    return None  # peer closed the TCP connection
+                    self.closed = True  # peer closed the TCP connection
+                    return None
                 self._buf += chunk
                 self._drain_buffer()
             return self._messages.popleft()
         except socket.timeout:
             return None
+        except (ConnectionError, OSError):
+            self.closed = True
+            raise
 
     def close(self):
+        self.closed = True
         try:
             self._sock.close()
         except Exception:
             pass
+
+
+class PageBlocked(RuntimeError):
+    """The page cannot respond: it shows a dialog or is frozen."""
+
+
+class DialogOpen(PageBlocked):
+    """The page shows a confirm, prompt or beforeunload dialog; answer it with answer_dialog()."""
+
+    def __init__(self, dialog: dict):
+        self.dialog = dict(dialog)
+        kind = self.dialog.get("type") or "dialog"
+        shown = ("a 'Leave this page?' dialog (changes made on it may not be saved)" if kind == "beforeunload"
+                 else f"a {kind} dialog: {self.dialog.get('message', '')!r}")
+        super().__init__(f"The page shows {shown}. Nothing on it responds until the dialog is answered: "
+                         "b.answer_dialog(True) for OK, b.answer_dialog(False) for Cancel.")
+
+
+class PageFrozen(PageBlocked):
+    """The page does not respond; Chrome reports a dialog only to connections open when it appeared."""
+
+    def __init__(self, url: str = "", stuck: bool = False):
+        if stuck:
+            text = ("This tab is stuck and did not open the page. Close it with b.close_tab(), then open "
+                    "the page in a new tab with b.new_tab(url).")
+        else:
+            again = f"b.goto({url!r})" if url else "b.goto(url)"
+            text = ("This tab is not responding. It most likely shows a dialog that opened while Proxima "
+                    "was not connected to it, which cannot be answered from here. Open the page again with "
+                    f"{again} to close the dialog; if the tab stays stuck, close it with b.close_tab().")
+        super().__init__(text)
+
+
+# Commands that work while a page dialog is open.
+_DIALOG_SAFE = frozenset({"Page.handleJavaScriptDialog", "Page.enable", "Page.setLifecycleEventsEnabled"})
+
+# Commands answered by Chrome itself, so they work while the page is frozen.
+_FROZEN_SAFE = _DIALOG_SAFE | {"Page.navigate", "Page.reload", "Page.getNavigationHistory",
+                               "Page.navigateToHistoryEntry", "Page.bringToFront", "Page.close"}
+
+# Events that only a responding page sends.
+_LIVE_EVENTS = frozenset({"Page.frameNavigated", "Page.navigatedWithinDocument", "Page.domContentEventFired",
+                          "Page.loadEventFired", "Page.lifecycleEvent", "Page.javascriptDialogOpening",
+                          "Page.javascriptDialogClosed"})
+
+# Resolves once the DOM stops changing briefly, or after the given milliseconds.
+_QUIET_JS = """new Promise((resolve) => {
+  let timer = null, cap = null;
+  const finish = () => { observer.disconnect(); clearTimeout(timer); clearTimeout(cap); resolve(document.readyState); };
+  const observer = new MutationObserver(() => { clearTimeout(timer); timer = setTimeout(finish, 250); });
+  observer.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+  timer = setTimeout(finish, 250);
+  cap = setTimeout(finish, %d);
+})"""
+
+# Finds the file input by selector, label/name or nearby text; keeps it in window.__proximaFileField.
+_FILE_FIELD_JS = r"""((query) => {
+  const norm = (s) => (s || '').toString().replace(/\s+/g, ' ').trim().toLowerCase();
+  const roots = [document], inputs = [];
+  for (let i = 0; i < roots.length; i++) {
+    for (const el of roots[i].querySelectorAll('*')) {
+      if (el.shadowRoot) roots.push(el.shadowRoot);
+      if (el.matches('input[type=file]')) inputs.push(el);
+    }
+  }
+  if (!inputs.length) return { error: 'This page has no file field.' };
+  const names = (el) => [el.getAttribute('aria-label'), el.name, el.id, el.title,
+      ...(el.labels ? [...el.labels].map((l) => l.innerText) : [])]
+    .map((s) => (s || '').toString().replace(/\s+/g, ' ').trim()).filter(Boolean);
+  const list = () => inputs.map((el, n) => names(el)[0] || ('field ' + (n + 1))).join(', ');
+  const pick = (el) => { window.__proximaFileField = el; return { multiple: !!el.multiple, accept: el.accept || '', names: names(el) }; };
+  if (!query) {
+    if (inputs.length === 1) return pick(inputs[0]);
+    return { error: 'This page has ' + inputs.length + ' file fields; say which one: ' + list() };
+  }
+  const q = norm(query);
+  let el = null;
+  try { el = document.querySelector(query); } catch (e) { el = null; }
+  if (el) {
+    const own = el.matches('input[type=file]') ? el
+      : (el.control && el.control.type === 'file') ? el.control : el.querySelector('input[type=file]');
+    if (own) return pick(own);
+  }
+  const named = inputs.find((i) => names(i).some((n) => norm(n) === q))
+    || inputs.find((i) => names(i).some((n) => norm(n).includes(q)));
+  if (named) return pick(named);
+  const holders = [...document.querySelectorAll('button,a,label,[role=button],[tabindex],div,span,p,section,form')]
+    .filter((h) => { const t = norm(h.innerText); return t && t.length <= 200 && (t === q || t.includes(q)); })
+    .sort((a, b) => norm(a.innerText).length - norm(b.innerText).length);
+  for (const h of holders) {
+    let scope = h;
+    for (let up = 0; scope && up < 5; up++, scope = scope.parentElement) {
+      const inside = inputs.find((i) => scope.contains(i));
+      if (inside) return pick(inside);
+    }
+  }
+  return { error: 'No file field matches ' + JSON.stringify(query) + '. File fields on this page: ' + list() };
+})"""
 
 
 class ChromeBrowser:
@@ -478,11 +584,23 @@ class ChromeBrowser:
     def __init__(self, headless=False, connect_only=False):
         self._proc = None
         self._ws = None
+        self._tab_id = None
         self._cmd_id = 0
-        # Bounded queue of stashed CDP events (and stray responses) so messages
-        # interleaved between a request and its response are never lost. Capped
-        # so a long-lived browser session can't grow this without bound.
+        # Events received while waiting for command responses.
         self._events = deque(maxlen=1000)
+        # Responses that arrived while waiting for another command.
+        self._responses = {}
+        # Tab state, updated from Page events.
+        self._dialog = None
+        self._main_frame = None
+        self._loading = False
+        self._load_seq = 0           # page loads started so far
+        self._action_seq = 0
+        self._document = None        # loaderId of the current page
+        self._idle = set()           # loaderIds whose network went idle
+        self._frozen = False
+        self._frozen_checked = 0.0
+        self._notes = []
 
         if _is_cdp_alive():
             # CDP port is active — try to connect to existing Chrome
@@ -491,6 +609,8 @@ class ChromeBrowser:
                 # Verify it's actually responsive
                 self._js("1+1")
                 return  # Healthy Chrome, reuse it
+            except PageBlocked:
+                return  # the browser responds; only the page is blocked
             except Exception:
                 pass  # Stale/dead — fall through to kill + relaunch
 
@@ -544,9 +664,7 @@ class ChromeBrowser:
         tabs = self._get_tabs()
         page_tabs = [t for t in tabs if self._is_webpage_tab(t)]
         if not page_tabs:
-            # Open a blank tab using POST to avoid 405 Method Not Allowed on newer Chrome versions
-            req = urllib.request.Request(f"{CDP_URL}/json/new?about:blank", data=b"")
-            urllib.request.urlopen(req, timeout=5)
+            self._new_target("about:blank")
             time.sleep(1)
             tabs = self._get_tabs()
             page_tabs = [t for t in tabs if self._is_webpage_tab(t)]
@@ -559,34 +677,79 @@ class ChromeBrowser:
             raise RuntimeError("No connectable page tab available in Chrome.")
         if index >= len(page_tabs) or index < -len(page_tabs):
             index = 0
-        ws_url = page_tabs[index]["webSocketDebuggerUrl"]
+        self._attach(page_tabs[index])
+
+    def _attach(self, target: dict) -> None:
+        """Point this browser at one tab (a /json target)."""
+        ws = _WS(target["webSocketDebuggerUrl"])
         if self._ws:
             self._ws.close()
-        self._ws = _WS(ws_url)
+        self._ws = ws
+        self._tab_id = target.get("id")
+        self._responses = {}
+        self._dialog = None
+        self._main_frame = target.get("id")  # a tab's id is also the id of its main frame
+        self._loading = False
+        self._document = None
+        self._idle = set()
+        self._frozen = False
+        self._enable_page_events()
+
+    def _enable_page_events(self) -> None:
+        """Enables Page events; a page that does not answer Page.enable is marked frozen."""
+        enabled = self._cdp("Page.enable", timeout=2, allow_dialog=True)
+        self._send("Page.setLifecycleEventsEnabled", {"enabled": True})
+        if not enabled and not self._dialog:
+            self._frozen, self._frozen_checked = True, 0.0
+        self._pump(0.05)
+
+    def _new_target(self, url: str = "about:blank") -> dict:
+        """Opens a tab via /json/new (PUT on Chrome 111+, GET before) and returns its target."""
+        import urllib.parse
+        endpoint = f"{CDP_URL}/json/new?{urllib.parse.quote(url or 'about:blank', safe='')}"
+        last = None
+        for method in ("PUT", "GET"):
+            try:
+                req = urllib.request.Request(endpoint, data=b"" if method == "PUT" else None, method=method)
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    body = r.read()
+                try:
+                    return json.loads(body) if body else {}
+                except ValueError:
+                    return {}
+            except urllib.error.HTTPError as e:
+                last = e
+                if e.code != 405:
+                    break
+        raise RuntimeError(f"Chrome did not open a new tab: {last}")
+
+    def _activate(self, tab_id) -> None:
+        """Brings a tab to the front so its screenshots are current."""
+        if not tab_id:
+            return
+        try:
+            urllib.request.urlopen(f"{CDP_URL}/json/activate/{tab_id}", timeout=5).close()
+        except Exception:
+            pass
 
     def _get_tabs(self) -> list:
         r = urllib.request.urlopen(f"{CDP_URL}/json", timeout=5)
         return json.loads(r.read())
 
-    def _cdp(self, method: str, params: dict = None, timeout: float = 10) -> dict:
-        """Send CDP command and wait for the response with the matching id.
-
-        Events (messages with a "method" key, or any message whose id does not
-        match the one we're awaiting) are stashed on a queue instead of being
-        discarded, so nothing that arrives between our request and its response
-        is lost. The loop keeps reading until it finds the matching id or the
-        deadline passes; each blocking recv is bounded to the *remaining*
-        deadline so a single recv can never overrun the command budget.
-
-        Public behavior is preserved: returns the response dict, or {} on
-        timeout.
-        """
-        self._cmd_id += 1
-        mid = self._cmd_id
-        self._ws.send({"id": mid, "method": method, "params": params or {}})
+    def _cdp(self, method: str, params: dict = None, timeout: float = 10, allow_dialog: bool = False) -> dict:
+        """Send a CDP command and return its response ({} on timeout); raises DialogOpen / PageFrozen."""
+        guard = not allow_dialog and method not in _DIALOG_SAFE
+        if guard:
+            if self._dialog:
+                self._clear_alerts()
+            if self._frozen and method not in _FROZEN_SAFE:
+                self._check_frozen()
+        mid = self._send(method, params)
 
         deadline = time.time() + timeout
         while True:
+            if mid in self._responses:
+                return self._responses.pop(mid)
             now = time.time()
             if now >= deadline:
                 return {}
@@ -599,12 +762,263 @@ class ChromeBrowser:
             except (ConnectionError, OSError):
                 return {}
             if r is None:
+                if self._ws.closed:
+                    return {}
                 continue  # timeout/no data this iteration — re-check deadline
             if r.get("id") == mid:
                 return r
             # Event or response to a different/earlier command — stash it so a
             # later caller can still observe it, then keep waiting for our id.
-            self._events.append(r)
+            self._stash(r)
+            if guard and self._dialog:
+                self._clear_alerts()
+
+    def _send(self, method: str, params: dict = None) -> int:
+        """Sends a command without waiting; the response is stashed when it arrives."""
+        if self._ws is None or self._ws.closed:
+            raise ConnectionError("The connection to the browser tab is closed.")
+        self._cmd_id += 1
+        self._ws.send({"id": self._cmd_id, "method": method, "params": params or {}})
+        return self._cmd_id
+
+    def _clear_alerts(self) -> None:
+        """Closes open alerts; raises DialogOpen for a confirm, prompt or beforeunload dialog."""
+        for _ in range(50):
+            if not self._dialog:
+                return
+            if self._dialog.get("type") != "alert":
+                # Pending events may show that the dialog was already closed.
+                self._drain_events()
+                if self._dialog and self._dialog.get("type") != "alert":
+                    raise DialogOpen(self._dialog)
+                continue
+            self._close_alert()
+        if self._dialog:
+            raise DialogOpen(self._dialog)  # the page keeps opening alerts
+
+    def _drain_events(self, duration: float = 0.02) -> None:
+        """Stashes messages already received, reading for up to `duration` seconds."""
+        end = time.time() + duration
+        while self._ws and not self._ws.closed:
+            left = end - time.time()
+            if left <= 0:
+                return
+            self._ws.settimeout(max(0.005, left))
+            try:
+                r = self._ws.recv()
+            except (ConnectionError, OSError):
+                return
+            if r is None:
+                return
+            self._stash(r)
+
+    def _check_frozen(self) -> None:
+        """Re-checks a frozen page (at most every 2 s); raises PageFrozen while it does not answer."""
+        if time.time() - self._frozen_checked < 2.0:
+            raise PageFrozen(self._tab_url())
+        self._frozen = False
+        alive = self._cdp("Runtime.evaluate", {"expression": "1", "returnByValue": True}, timeout=3)
+        if not alive and not self._dialog:
+            self._frozen, self._frozen_checked = True, time.time()
+            raise PageFrozen(self._tab_url())
+
+    def _tab_url(self) -> str:
+        """Current tab URL from Chrome's history (works while the page is frozen)."""
+        try:
+            history = (self._cdp("Page.getNavigationHistory", timeout=3).get("result") or {})
+            entries = history.get("entries") or []
+            index = history.get("currentIndex", -1)
+            return entries[index]["url"] if 0 <= index < len(entries) else ""
+        except Exception:
+            return ""
+
+    def _stash(self, msg: dict) -> None:
+        """Stores an event (updating the tab state) or a late response."""
+        if "method" in msg:
+            self._events.append(msg)
+            self._note_event(msg)
+        elif "id" in msg:
+            self._responses[msg["id"]] = msg
+            while len(self._responses) > 200:
+                self._responses.pop(next(iter(self._responses)))
+
+    def _is_main_frame(self, frame_id) -> bool:
+        return self._main_frame is None or frame_id == self._main_frame
+
+    def _note_event(self, msg: dict) -> None:
+        method = msg.get("method")
+        p = msg.get("params") or {}
+        frame_id = p.get("frameId") or (p.get("frame") or {}).get("id")
+        if method in _LIVE_EVENTS and (frame_id is None or self._is_main_frame(frame_id)):
+            self._frozen = False
+        if method == "Page.lifecycleEvent":
+            if self._is_main_frame(p.get("frameId")):
+                if p.get("name") == "init":
+                    self._document = p.get("loaderId")
+                elif p.get("name") == "networkIdle":
+                    self._idle.add(p.get("loaderId"))
+                    if len(self._idle) > 50:
+                        self._idle = {self._document}
+        elif method == "Page.javascriptDialogOpening":
+            self._dialog = {"type": p.get("type") or "alert", "message": p.get("message") or "",
+                            "default": p.get("defaultPrompt") or "", "url": p.get("url") or ""}
+        elif method == "Page.javascriptDialogClosed":
+            self._dialog = None
+        elif method == "Page.frameStartedLoading" and self._is_main_frame(p.get("frameId")):
+            self._loading = True
+            self._load_seq += 1
+        elif method == "Page.frameStoppedLoading" and self._is_main_frame(p.get("frameId")):
+            self._loading = False
+        elif method == "Page.frameNavigated":
+            frame = p.get("frame") or {}
+            if not frame.get("parentId") and frame.get("id"):
+                self._main_frame = frame["id"]
+                self._document = frame.get("loaderId") or self._document
+                self._dialog = None
+
+    def _pump(self, duration: float = 0.05) -> None:
+        """Reads events for up to `duration` s, closing alerts; stops at a dialog that needs an answer."""
+        if not self._ws:
+            return
+        end = time.time() + duration
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return
+            self._ws.settimeout(max(0.01, left))
+            try:
+                r = self._ws.recv()
+            except (ConnectionError, OSError):
+                return
+            if r is None:
+                if self._ws.closed:
+                    return
+                continue
+            self._stash(r)
+            if self._dialog:
+                try:
+                    self._clear_alerts()
+                except DialogOpen:
+                    return
+
+    def _close_alert(self) -> None:
+        """Accepts an alert and records its text as a note."""
+        d = self._dialog
+        message = (d or {}).get("message", "")
+        self._cdp("Page.handleJavaScriptDialog", {"accept": True}, timeout=5, allow_dialog=True)
+        # A dialog opened right after this one stays recorded.
+        if self._dialog is d:
+            self._dialog = None
+        self._notes.append(f"The page showed a message, and it was closed with OK: {message!r}")
+
+    def take_notes(self) -> str:
+        """Returns and clears the pending page notes (closed alerts, slow loads)."""
+        notes, self._notes = self._notes, []
+        return "\n".join(dict.fromkeys(notes))
+
+    def dialog(self) -> dict | None:
+        """The confirm, prompt or "leave page?" dialog the page shows now, or None."""
+        self._pump(0.05)
+        return dict(self._dialog) if self._dialog else None
+
+    def answer_dialog(self, accept: bool = True, text: str | None = None) -> str:
+        """Accepts (OK / Leave) or dismisses the open dialog; `text` fills a prompt."""
+        self._pump(0.05)
+        d = self._dialog
+        if not d:
+            raise RuntimeError("No dialog is open on the page.")
+        kind = d.get("type") or "dialog"
+        params = {"accept": bool(accept)}
+        if accept and text is not None and kind == "prompt":
+            params["promptText"] = str(text)
+        # An accepted beforeunload resumes the load it held up, which is already counted.
+        since = self._load_seq - 1 if kind == "beforeunload" and self._loading else self._load_seq
+        r = self._cdp("Page.handleJavaScriptDialog", params, timeout=5, allow_dialog=True)
+        if not r:
+            raise RuntimeError("Chrome did not answer the dialog in time; check the page again.")
+        if self._dialog is d:
+            self._dialog = None
+        if r.get("error"):
+            raise RuntimeError("The dialog had already closed (it may have been answered in the browser window).")
+        self._settle(self._wait_loaded(since, grace=1.0 if kind == "beforeunload" and accept else 0.5))
+        message = d.get("message", "")
+        if kind == "beforeunload":
+            return "Left the page." if accept else "Stayed on the page."
+        if kind == "alert":
+            return f"Closed the message {message!r}."
+        how = "OK" if accept else "Cancel"
+        if "promptText" in params:
+            how += f" and the text {params['promptText']!r}"
+        return f"Answered the {kind} dialog {message!r} with {how}."
+
+    def _wait_loaded(self, since: int, timeout: float = 20.0, grace: float = 0.5, started: bool = False) -> bool:
+        """True once a load newer than `since` finishes; False if none starts in `grace` s or on timeout."""
+        begin = time.time()
+        while True:
+            self._pump(0.1)
+            if self._dialog:
+                raise DialogOpen(self._dialog)
+            if self._load_seq > since:
+                if not self._loading:
+                    return True
+            elif not started and time.time() - begin >= grace:
+                return False
+            if time.time() - begin >= timeout:
+                self._notes.append(f"The page was still loading after {timeout:g}s; "
+                                   "use browser_wait for what you need on it.")
+                return False
+
+    def _wait_network_idle(self, max_wait: float = 2.0) -> None:
+        """Waits for Chrome's networkIdle lifecycle event, at most `max_wait` seconds."""
+        end = time.time() + max_wait
+        while self._document not in self._idle and time.time() < end:
+            self._pump(0.1)
+            if self._dialog:
+                raise DialogOpen(self._dialog)
+
+    def _settle(self, loaded: bool = False) -> None:
+        """Waits for network idle (if `loaded`) and a quiet DOM, within a 2.5 s / 1.5 s budget."""
+        start = time.time()
+        budget = 2.5 if loaded else 1.5
+        if loaded:
+            self._wait_network_idle(max_wait=2.0)
+        quiet_ms = max(500, int((budget - (time.time() - start)) * 1000))
+        try:
+            self.run_js(_QUIET_JS % quiet_ms, timeout=quiet_ms / 1000 + 5)
+        except PageBlocked:
+            raise
+        except Exception:
+            pass
+
+    def _wait_ready(self, url: str, timeout: float = 20.0) -> None:
+        """Waits until a tab opened before attaching has loaded its own page, not about:blank."""
+        blank = (url or "about:blank") == "about:blank"
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                state = self.run_js("[document.readyState, location.href]", timeout=5)
+            except PageBlocked:
+                raise
+            except Exception:
+                state = None
+            if isinstance(state, list) and state[0] == "complete" and (blank or state[1] != "about:blank"):
+                return
+            self._pump(0.2)
+        self._notes.append(f"The page was still loading after {timeout:g}s; use browser_wait for what you need on it.")
+
+    def _no_dialog(self) -> None:
+        """Before leaving a tab: closes alerts and raises DialogOpen for any other dialog."""
+        self._pump(0.02)
+        self._clear_alerts()
+
+    def begin_action(self) -> None:
+        """Marks the start of a step, so after_action() knows whether it opened a page."""
+        self._pump(0.02)
+        self._action_seq = self._load_seq
+
+    def after_action(self, grace: float = 0.5, timeout: float = 20.0) -> None:
+        """Waits for a page the step opened to load, then for the page to settle."""
+        self._settle(self._wait_loaded(self._action_seq, timeout=timeout, grace=grace))
 
     def _js(self, expression: str) -> str:
         """Run JavaScript and return result value."""
@@ -615,23 +1029,57 @@ class ChromeBrowser:
         result = r.get("result", {}).get("result", {})
         return result.get("value", "")
 
-    def goto(self, url: str):
-        """Navigate to URL."""
-        self._cdp("Page.navigate", {"url": url})
-        time.sleep(2)  # wait for load
+    def goto(self, url: str, timeout: float = 20.0):
+        """Open `url`, wait for the load and return the title; RuntimeError if it cannot open."""
+        since = self._load_seq
+        r = self._cdp("Page.navigate", {"url": url}, timeout=timeout)
+        if not r:
+            if self._frozen:
+                raise PageFrozen(stuck=True)
+            raise RuntimeError(f"Chrome did not start opening {url} within {timeout:g}s.")
+        if r.get("error"):
+            raise RuntimeError(f"Chrome could not open {url}: {r['error'].get('message', r['error'])}")
+        res = r.get("result") or {}
+        error = res.get("errorText")
+        if error == "net::ERR_ABORTED":
+            if res.get("isDownload"):
+                self._notes.append(f"{url} is a file, so Chrome downloaded it instead of showing a page.")
+            else:
+                self._notes.append(f"{url} did not open a new page (the site sent no page, or another "
+                                   "page opened instead).")
+        elif error:
+            raise RuntimeError(f"Could not open {url}: {error}")
+        # No loaderId: a jump inside the same page (#section), which does not load.
+        self._settle(bool(res.get("loaderId")) and not error
+                     and self._wait_loaded(since, timeout=timeout, started=True))
         return self._js("document.title")
 
+    def _history(self, step: int) -> None:
+        """Goes `step` entries back (-1) or forward (+1) in this tab's history."""
+        history = (self._cdp("Page.getNavigationHistory").get("result") or {})
+        entries = history.get("entries") or []
+        index = history.get("currentIndex", -1) + step
+        since = self._load_seq
+        if entries:
+            if not 0 <= index < len(entries):
+                raise RuntimeError("There is no earlier page in this tab." if step < 0
+                                   else "There is no later page in this tab.")
+            self._cdp("Page.navigateToHistoryEntry", {"entryId": entries[index]["id"]})
+        else:
+            self._js("history.back()" if step < 0 else "history.forward()")
+        # Same-document entries never load, so the wait ends after the grace period.
+        self._settle(self._wait_loaded(since, grace=1.0))
+
     def back(self):
-        self._js("history.back()")
-        time.sleep(1)
+        self._history(-1)
 
     def forward(self):
-        self._js("history.forward()")
-        time.sleep(1)
+        self._history(1)
 
-    def reload(self):
+    def reload(self, timeout: float = 20.0):
+        since = self._load_seq
         self._cdp("Page.reload")
-        time.sleep(2)
+        self._settle(self._wait_loaded(since, timeout=timeout, started=True))
 
     def url(self) -> str:
         return self._js("location.href")
@@ -709,27 +1157,30 @@ class ChromeBrowser:
             "type": "mouseMoved", "x": x, "y": y
         })
 
-    def scroll(self, x: int, y: int, delta_x=0, delta_y=-300):
-        """Low-level wheel scroll at position (x, y). delta_y NEGATIVE = scroll DOWN,
-        positive = scroll UP. NOTE: the first two args are the POINTER position, not
-        the scroll amount — prefer scroll_down()/scroll_up() below for clarity."""
+    def scroll(self, x: int, y: int, delta_x=0, delta_y=300):
+        """Wheel scroll with the pointer at (x, y); positive delta_y scrolls down."""
         self._cdp("Input.dispatchMouseEvent", {
             "type": "mouseWheel", "x": x, "y": y,
             "deltaX": delta_x, "deltaY": delta_y
         })
 
+    def _viewport_center(self) -> tuple:
+        try:
+            w, h = json.loads(self._js("JSON.stringify([innerWidth, innerHeight])") or "[0,0]")
+            return max(1, int(w) // 2), max(1, int(h) // 2)
+        except Exception:
+            return 100, 100
+
     def scroll_down(self, amount: int = 600):
-        """Scroll the page DOWN by `amount` pixels (clear, unambiguous)."""
-        self._cdp("Input.dispatchMouseEvent", {
-            "type": "mouseWheel", "x": 0, "y": 0, "deltaX": 0, "deltaY": -abs(amount)
-        })
+        """Scroll the page DOWN by `amount` pixels (wheel at the viewport center)."""
+        x, y = self._viewport_center()
+        self.scroll(x, y, 0, abs(amount))
         return f"Scrolled down {abs(amount)}px"
 
     def scroll_up(self, amount: int = 600):
-        """Scroll the page UP by `amount` pixels (clear, unambiguous)."""
-        self._cdp("Input.dispatchMouseEvent", {
-            "type": "mouseWheel", "x": 0, "y": 0, "deltaX": 0, "deltaY": abs(amount)
-        })
+        """Scroll the page UP by `amount` pixels."""
+        x, y = self._viewport_center()
+        self.scroll(x, y, 0, -abs(amount))
         return f"Scrolled up {abs(amount)}px"
 
     def drag(self, x1, y1, x2, y2, steps=10):
@@ -2083,9 +2534,28 @@ class ChromeBrowser:
         """Find any element by text. Returns {tag, text, x, y} or None."""
         return self._find_element(text, kind="any", timeout=timeout)
 
-    def run_js(self, code: str) -> str:
-        """Run arbitrary JavaScript on the page."""
-        return self._js(code)
+    def run_js(self, code: str, timeout: float = 30):
+        """Run JavaScript and return its value (Promises awaited); a JS error raises RuntimeError."""
+        r = self._cdp("Runtime.evaluate", {
+            "expression": code,
+            "returnByValue": True,
+            "awaitPromise": True,
+        }, timeout=timeout)
+        if not r:
+            raise RuntimeError(f"JavaScript did not finish within {timeout:g}s.")
+        if r.get("error"):
+            raise RuntimeError(f"JavaScript could not run: {r['error'].get('message', r['error'])}")
+        res = r.get("result", {})
+        exc = res.get("exceptionDetails")
+        if exc:
+            detail = (exc.get("exception") or {}).get("description") or exc.get("text") or "unknown error"
+            raise RuntimeError(f"JavaScript error: {detail[:800]}")
+        value = res.get("result", {})
+        if "value" in value:
+            return value["value"]
+        if value.get("type") == "undefined":
+            return None
+        return value.get("unserializableValue") or value.get("description") or ""
 
     def screenshot(self, path: str = "screenshot.png"):
         """Take screenshot and save to file."""
@@ -2107,22 +2577,86 @@ class ChromeBrowser:
         return "Screenshot failed"
 
     def new_tab(self, url="about:blank"):
-        """Open new tab."""
-        req = urllib.request.Request(f"{CDP_URL}/json/new?{url}", data=b"")
-        urllib.request.urlopen(req, timeout=5)
-        time.sleep(1)
-        self._connect_tab(-1)  # connect to newest tab
+        """Open a new tab, work in it, and wait until its page has loaded."""
+        self._no_dialog()
+        target = self._new_target(url)
+        if target.get("webSocketDebuggerUrl"):
+            self._attach(target)
+        else:
+            time.sleep(1)  # older Chrome lists the new tab a moment later
+            self._connect_tab(-1)
+        self._wait_ready(url)
+        self._settle(loaded=(url or "about:blank") != "about:blank")
+
+    def upload_files(self, field, paths) -> str:
+        """Sets the files of the file field found by `field` and fires its change event."""
+        files = [os.path.abspath(str(p)) for p in paths]
+        if not files:
+            raise RuntimeError("Give at least one file to attach.")
+        for f in files:
+            if not os.path.isfile(f):
+                raise RuntimeError(f"Not a file: {f}")
+        info = self.run_js(f"{_FILE_FIELD_JS}({json.dumps(field)})")
+        if not isinstance(info, dict):
+            raise RuntimeError("The file field could not be found on the page.")
+        if info.get("error"):
+            raise RuntimeError(info["error"])
+        if len(files) > 1 and not info.get("multiple"):
+            raise RuntimeError("This file field takes only one file; attach one file to it.")
+        ref = self._cdp("Runtime.evaluate", {"expression": "window.__proximaFileField", "returnByValue": False})
+        object_id = ((ref.get("result") or {}).get("result") or {}).get("objectId")
+        if not object_id:
+            raise RuntimeError("The file field could not be reached on the page.")
+        try:
+            r = self._cdp("DOM.setFileInputFiles", {"files": files, "objectId": object_id}, timeout=15)
+            if r.get("error") and "enable" in str(r["error"].get("message", "")).lower():
+                self._cdp("DOM.enable")
+                r = self._cdp("DOM.setFileInputFiles", {"files": files, "objectId": object_id}, timeout=15)
+        finally:
+            try:
+                self._cdp("Runtime.releaseObject", {"objectId": object_id}, timeout=5)
+                self._js("delete window.__proximaFileField")
+            except PageBlocked:
+                pass  # a dialog the upload opened is reported instead
+        if not r:
+            raise RuntimeError("Chrome did not attach the files in time.")
+        if r.get("error"):
+            raise RuntimeError(f"Chrome could not attach the files: {r['error'].get('message', r['error'])}")
+        names = ", ".join(os.path.basename(f) for f in files)
+        label = (info.get("names") or [field or "the file field"])[0]
+        accepts = f" The field asks for: {info['accept']}." if info.get("accept") else ""
+        return f"Attached {names} to '{label}'.{accepts}"
+
+    def switch_tab(self, index: int):
+        """Work in the tab with this number from tabs(), and bring it to the front."""
+        page_tabs = [t for t in self._get_tabs() if self._is_webpage_tab(t)]
+        if not 0 <= index < len(page_tabs):
+            raise RuntimeError(f"No tab number {index}; there are {len(page_tabs)} tabs (0-{len(page_tabs) - 1}).")
+        if page_tabs[index].get("id") == self._tab_id:
+            self._activate(self._tab_id)
+            return
+        self._no_dialog()
+        self._attach(page_tabs[index])
+        self._activate(self._tab_id)
 
     def close_tab(self):
-        """Close current tab."""
-        tabs = self._get_tabs()
-        page_tabs = [t for t in tabs if self._is_webpage_tab(t)]
-        if len(page_tabs) > 1:
-            tab_id = page_tabs[-1]["id"]
-            req = urllib.request.Request(f"{CDP_URL}/json/close/{tab_id}", data=b"")
-            urllib.request.urlopen(req, timeout=5)
+        """Close the current tab and switch to another; the last tab is replaced by a blank one."""
+        page_tabs = [t for t in self._get_tabs() if self._is_webpage_tab(t)]
+        current = next((t for t in page_tabs if t.get("id") == self._tab_id), None)
+        if current is None:
+            raise RuntimeError("The tab being worked in is already closed.")
+        if len(page_tabs) == 1:
+            self._new_target("about:blank")
             time.sleep(0.5)
-            self._connect_tab(0)
+        if self._ws:
+            self._ws.close()
+            self._ws = None
+        urllib.request.urlopen(f"{CDP_URL}/json/close/{current['id']}", timeout=5).close()
+        time.sleep(0.5)
+        self._tab_id = None
+        self._connect_tab(0)
+        self._activate(self._tab_id)
+        return f"Closed tab: {current.get('title') or current.get('url', '')}"
 
     def tabs(self) -> str:
         """List all open tabs."""
@@ -2132,7 +2666,8 @@ class ChromeBrowser:
         # Enumerate the FILTERED page list so the displayed [i] matches the index
         # _connect_tab(index) expects (it indexes into page_tabs, not all targets).
         for i, t in enumerate(page_tabs):
-            lines.append(f"  [{i}] {t.get('title', '?')[:50]} — {t.get('url', '?')[:60]}")
+            mark = " (current)" if t.get("id") == self._tab_id else ""
+            lines.append(f"  [{i}] {t.get('title', '?')[:50]} — {t.get('url', '?')[:60]}{mark}")
         return f"{len(lines)} tabs:\n" + "\n".join(lines)
 
     def close(self):

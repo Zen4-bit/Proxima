@@ -5,6 +5,7 @@
 
 const { postJson } = require('./_http.cjs');
 const { API_ENDPOINTS, ANTHROPIC_VERSION, MAX_TOKENS, resolveModel } = require('../models.cjs');
+const { contentToText, toAnthropicContent } = require('./_content.cjs');
 
 async function call(apiKey, messageOrMessages, options = {}) {
     const model = resolveModel('claude', null, options.modelId || null);
@@ -16,7 +17,7 @@ async function call(apiKey, messageOrMessages, options = {}) {
     if (Array.isArray(messageOrMessages)) {
         const sysMsgs = messageOrMessages.filter(m => m.role === 'system');
         if (sysMsgs.length > 0) {
-            system = sysMsgs.map(m => m.content).join('\n\n');
+            system = sysMsgs.map(m => contentToText(m.content)).join('\n\n');
         }
 
         messages = _normalizeAlternation(_convertMessagesToAnthropic(messageOrMessages));
@@ -24,11 +25,11 @@ async function call(apiKey, messageOrMessages, options = {}) {
         if (filePath && messages.length > 0) {
             const lastMsg = messages[messages.length - 1];
             if (lastMsg.role === 'user') {
-                lastMsg.content = _buildMultimodalContent(lastMsg.content, filePath);
+                lastMsg.content = toAnthropicContent(lastMsg.content, filePath);
             }
         }
     } else {
-        const content = filePath ? _buildMultimodalContent(messageOrMessages, filePath) : messageOrMessages;
+        const content = filePath ? toAnthropicContent(messageOrMessages, filePath) : messageOrMessages;
         messages = [{ role: 'user', content }];
     }
 
@@ -50,7 +51,7 @@ async function call(apiKey, messageOrMessages, options = {}) {
     const body = JSON.stringify(payload);
 
     const start = Date.now();
-    const response = await _request(apiKey, body);
+    const response = await _request(apiKey, body, options.signal);
     const elapsed = Date.now() - start;
 
     const text = _extractText(response);
@@ -103,7 +104,7 @@ function _convertMessagesToAnthropic(openAiMessages) {
             if (m.tool_calls && m.tool_calls.length > 0) {
                 const content = [];
                 if (m.content) {
-                    content.push({ type: 'text', text: m.content });
+                    content.push({ type: 'text', text: contentToText(m.content) });
                 }
                 m.tool_calls.forEach(tc => {
                     let input = {};
@@ -123,7 +124,7 @@ function _convertMessagesToAnthropic(openAiMessages) {
                 });
                 anthropicMessages.push({ role: 'assistant', content });
             } else {
-                anthropicMessages.push({ role: 'assistant', content: m.content || '' });
+                anthropicMessages.push({ role: 'assistant', content: contentToText(m.content) });
             }
         } else if (m.role === 'tool') {
             const block = {
@@ -142,7 +143,7 @@ function _convertMessagesToAnthropic(openAiMessages) {
                 });
             }
         } else {
-            anthropicMessages.push({ role: 'user', content: m.content });
+            anthropicMessages.push({ role: 'user', content: Array.isArray(m.content) ? toAnthropicContent(m.content) : m.content });
         }
     }
 
@@ -183,44 +184,7 @@ function _extractText(response) {
         .join('');
 }
 
-function _buildMultimodalContent(message, filePath) {
-    const fs = require('fs');
-    const path = require('path');
-
-    const parts = [];
-
-    try {
-        const ext = path.extname(filePath).toLowerCase();
-        const mimeTypes = {
-            '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-            '.gif': 'image/gif', '.webp': 'image/webp',
-        };
-        const mime = mimeTypes[ext];
-
-        if (mime && fs.existsSync(filePath)) {
-            const data = fs.readFileSync(filePath);
-            parts.push({
-                type: 'image',
-                source: {
-                    type: 'base64',
-                    media_type: mime,
-                    data: data.toString('base64'),
-                },
-            });
-        }
-    } catch (e) {
-        console.error('[BYOK/Anthropic] Failed to read file for multimodal:', e.message);
-    }
-
-    if (Array.isArray(message)) {
-        parts.push(...message);
-    } else {
-        parts.push({ type: 'text', text: message || '' });
-    }
-    return parts;
-}
-
-function _request(apiKey, body) {
+function _request(apiKey, body, signal) {
     return postJson(
         API_ENDPOINTS.claude,
         {
@@ -231,6 +195,7 @@ function _request(apiKey, body) {
         },
         body,
         'Anthropic API',
+        { signal },
     );
 }
 

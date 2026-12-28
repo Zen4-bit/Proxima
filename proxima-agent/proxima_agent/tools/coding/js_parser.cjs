@@ -1,7 +1,15 @@
 const fs = require('fs');
 const path = require('path');
-const acorn = require('acorn');
-const acornLoose = require('acorn-loose');
+// Falls back to the copies in ./vendor when the packages are not installed.
+function load(name, vendored) {
+  try {
+    return require(name);
+  } catch (e) {
+    return require(path.join(__dirname, 'vendor', vendored));
+  }
+}
+const acorn = load('acorn', 'acorn.js');
+const acornLoose = load('acorn-loose', 'acorn-loose.js');
 
 // Proxima — JS Parser.
 // JavaScript AST parser using Acorn/Acorn-Loose. TypeScript (.ts/.tsx) support is best-effort.

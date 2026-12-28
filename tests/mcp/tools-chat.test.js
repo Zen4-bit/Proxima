@@ -78,12 +78,32 @@ test('ask_all_ais: a failing provider is reported inline as an Error, not thrown
     assert.match(textOf(res), /Error:.*rate limited/);
 });
 
-test('smart_query: runs the agentic executor and appends the strategy/quality footer', async () => {
+test('smart_query: runs the agentic executor and appends the strategy footer without a made-up score', async () => {
     const h = registerModule(register);
     const res = await h.tools.get('smart_query').handler({ message: 'do it', mode: 'verify' });
     assert.match(textOf(res), /executor answer/);
     assert.match(textOf(res), /strategy: direct/);
-    assert.match(textOf(res), /quality: 9\/10/);
+    assert.doesNotMatch(textOf(res), /quality:/);
+});
+
+test('smart_query: provider names are matched case-insensitively', async () => {
+    let seen = null;
+    const h = registerModule(register, {
+        initAgenticExecutor: () => ({ execute: async (msg, opts) => { seen = opts; return { response: 'ok', plan: { strategy: 'direct' } }; } }),
+    });
+    await h.tools.get('smart_query').handler({ message: 'x', preferredProvider: ' Claude ' });
+    assert.equal(seen.preferredProvider, 'claude');
+});
+
+test('ask tools refuse to read files when file reading is turned off', async () => {
+    const h = registerModule(register, {
+        deps: { fileReadingBlocked: (files) => (files && files.length ? { content: [{ type: 'text', text: 'Error: off' }], isError: true } : null) },
+    });
+    const res = await h.tools.get('ask_claude').handler({ message: 'look', files: ['a.js'] });
+    assert.equal(res.isError, true);
+    assert.equal(h.smartChatCalls.length, 0);
+    await h.tools.get('ask_claude').handler({ message: 'no files' });
+    assert.equal(h.smartChatCalls.length, 1);
 });
 
 test('smart_query: an executor error result becomes a toolError', async () => {

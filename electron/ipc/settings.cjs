@@ -224,8 +224,8 @@ function registerSettingsHandlers(deps) {
 
     ipcMain.handle('byok-save-key', (_, provider, key) => {
         try {
-            byokKeys.saveKey(provider, key);
-            return { success: true, provider };
+            const saved = byokKeys.saveKey(provider, key) || {};
+            return { success: true, provider, warning: saved.warning || null };
         } catch (e) {
             return { success: false, error: e.message };
         }

@@ -5,11 +5,55 @@ const { ipcMain, app } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
+const POWERSHELL = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+
+// The folder is passed by env var, never as script text.
+// Setting and clearing PROXIMA_PATH_REFRESH broadcasts WM_SETTINGCHANGE.
+const PATH_SCRIPT = [
+    "$d = $env:PROXIMA_BIN_DIR",
+    "$k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",
+    "$p = [string]$k.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)",
+    "$parts = @($p -split ';' | Where-Object { $_ -ne '' })",
+    "$keep = @($parts | Where-Object { $_.TrimEnd('\\') -ne $d.TrimEnd('\\') })",
+    "$next = if ($env:PROXIMA_PATH_ACTION -eq 'add') { $keep + $d } else { $keep }",
+    "if (($next -join ';') -ne ($parts -join ';')) {",
+    "  $k.SetValue('Path', ($next -join ';'), [Microsoft.Win32.RegistryValueKind]::ExpandString)",
+    "  [Environment]::SetEnvironmentVariable('PROXIMA_PATH_REFRESH', '1', 'User')",
+    "  [Environment]::SetEnvironmentVariable('PROXIMA_PATH_REFRESH', $null, 'User')",
+    "}",
+].join('; ');
+
+function updateUserPath(binDir, action) {
+    const { execFile } = require('child_process');
+    return new Promise((resolve) => {
+        execFile(POWERSHELL, ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', PATH_SCRIPT], {
+            windowsHide: true,
+            timeout: 30000,
+            env: { ...process.env, PROXIMA_BIN_DIR: binDir, PROXIMA_PATH_ACTION: action },
+        }, (err) => resolve(err || null));
+    });
+}
+
+// Code page 65001 (UTF-8) keeps non-ASCII paths working; the old code page is restored.
+function windowsShim(nodeRunner, cliSource) {
+    return [
+        '@echo off',
+        'setlocal',
+        'for /f "tokens=2 delims=:." %%a in (\'chcp\') do set "_PROXIMA_CP=%%a"',
+        'chcp 65001 >nul',
+        'set "ELECTRON_RUN_AS_NODE=1"',
+        `"${nodeRunner}" "${cliSource}" %*`,
+        'set "_PROXIMA_RC=%ERRORLEVEL%"',
+        'if defined _PROXIMA_CP chcp %_PROXIMA_CP% >nul',
+        'exit /b %_PROXIMA_RC%',
+        '',
+    ].join('\r\n');
+}
+
 function registerCLIHandlers(deps) {
 
 ipcMain.handle('install-cli', async () => {
     try {
-        const { exec } = require('child_process');
         const os = require('os');
 
         const asarPath = path.join(app.getAppPath() + '.unpacked', 'cli', 'proxima-cli.cjs');
@@ -23,18 +67,9 @@ ipcMain.handle('install-cli', async () => {
             const binDir = path.join(app.getPath('userData'), 'bin');
             fs.mkdirSync(binDir, { recursive: true });
 
-            fs.writeFileSync(
-                path.join(binDir, 'proxima.cmd'),
-                `@echo off\r\nset "ELECTRON_RUN_AS_NODE=1"\r\n"${nodeRunner}" "${cliSource}" %*\r\n`
-            );
+            fs.writeFileSync(path.join(binDir, 'proxima.cmd'), windowsShim(nodeRunner, cliSource), 'utf8');
 
-            // Pass binDir via env var to prevent PowerShell command injection.
-            const ps = "$d=$env:PROXIMA_BIN_DIR;$p=[Environment]::GetEnvironmentVariable('Path','User');if($p -notlike \"*$d*\"){[Environment]::SetEnvironmentVariable('Path',$p+';'+$d,'User')}";
-            const pathErr = await new Promise((resolve) => {
-                exec(`powershell -NoProfile -Command "${ps}"`,
-                    { windowsHide: true, env: { ...process.env, PROXIMA_BIN_DIR: binDir } },
-                    (err) => resolve(err || null));
-            });
+            const pathErr = await updateUserPath(binDir, 'add');
 
             if (pathErr) {
                 return {
@@ -94,7 +129,6 @@ ipcMain.handle('is-cli-installed', () => {
 
 ipcMain.handle('uninstall-cli', async () => {
     try {
-        const { exec } = require('child_process');
         const os = require('os');
         const binDir = path.join(app.getPath('userData'), 'bin');
 
@@ -102,13 +136,7 @@ ipcMain.handle('uninstall-cli', async () => {
             const cmdPath = path.join(binDir, 'proxima.cmd');
             if (fs.existsSync(cmdPath)) fs.unlinkSync(cmdPath);
 
-            // Pass binDir via env var to prevent PowerShell command injection.
-            const ps = "$d=$env:PROXIMA_BIN_DIR;$p=[Environment]::GetEnvironmentVariable('Path','User');$p=($p -split ';'|Where-Object{$_ -ne $d})-join';';[Environment]::SetEnvironmentVariable('Path',$p,'User')";
-            await new Promise((resolve) => {
-                exec(`powershell -NoProfile -Command "${ps}"`,
-                    { windowsHide: true, env: { ...process.env, PROXIMA_BIN_DIR: binDir } },
-                    () => resolve());
-            });
+            await updateUserPath(binDir, 'remove');
         } else {
             const shPath = path.join(binDir, 'proxima');
             if (fs.existsSync(shPath)) fs.unlinkSync(shPath);

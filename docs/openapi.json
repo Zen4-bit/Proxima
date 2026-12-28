@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Proxima AI Gateway API",
-    "version": "5.5.0",
+    "version": "6.0.0",
     "description": "Unified AI Gateway — Route to ChatGPT, Claude, Gemini, and Perplexity through a single OpenAI-compatible API. Supports chat, search, translate, code, analyze, debate, and more via a single endpoint with function-based routing.",
     "contact": {
       "name": "Proxima Support",
@@ -459,7 +459,16 @@
       }
     }
   },
+  "security": [
+    {},
+    { "bearerAuth": [] },
+    { "apiKeyHeader": [] }
+  ],
   "components": {
+    "securitySchemes": {
+      "bearerAuth": { "type": "http", "scheme": "bearer", "description": "Only needed after an API key is created in Proxima." },
+      "apiKeyHeader": { "type": "apiKey", "in": "header", "name": "x-api-key", "description": "Same key, sent as the x-api-key header." }
+    },
     "schemas": {
       "ChatRequest": {
         "type": "object",
@@ -706,7 +715,7 @@
         "properties": {
           "success": { "type": "boolean" },
           "server": { "type": "string", "example": "Proxima API" },
-          "version": { "type": "string", "example": "5.5.0" },
+          "version": { "type": "string", "example": "6.0.0" },
           "port": { "type": "integer", "example": 3210 },
           "enabledProviders": {
             "type": "array",

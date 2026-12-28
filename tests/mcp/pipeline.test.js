@@ -3,7 +3,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
-import { createSmartChat } from '../../src/mcp/pipeline.js';
+import { createSmartChat, isSafeToResend } from '../../src/mcp/pipeline.js';
 
 function makeDeps(overrides = {}) {
     const rec = { chatArgs: null, success: [], errors: [], usage: [] };
@@ -36,7 +36,39 @@ test('smartChat: resolves a provider by name and returns provider.chat result', 
     const out = await smartChat('plain question', 'claude');
     assert.equal(out, 'model response');
     assert.equal(rec.chatArgs.msg, 'plain question');
-    assert.equal(rec.chatArgs.useCache, true);
+    assert.equal(rec.chatArgs.useCache, false, 'a repeated message must reach the provider again');
+});
+
+test('smartChat: a timeout is never retried, so the message is not sent twice', async () => {
+    let calls = 0;
+    const { deps } = makeDeps({
+        chat: async () => { calls++; const e = new Error('Request timed out — no activity'); e.retryable = true; throw e; },
+    });
+    const smartChat = createSmartChat(deps);
+    await assert.rejects(() => smartChat('hi', 'claude'), /timed out/);
+    assert.equal(calls, 1);
+});
+
+test('smartChat: a message that never left Proxima is retried', async () => {
+    let calls = 0;
+    const { deps } = makeDeps({
+        chat: async () => {
+            calls++;
+            if (calls === 1) { const e = new Error('write failed'); e.notSent = true; throw e; }
+            return 'second try';
+        },
+    });
+    const smartChat = createSmartChat(deps);
+    assert.equal(await smartChat('hi', 'claude'), 'second try');
+    assert.equal(calls, 2);
+});
+
+test('isSafeToResend: only unsent messages and rate limits, never a closed app', () => {
+    assert.equal(isSafeToResend(Object.assign(new Error('x'), { notSent: true })), true);
+    assert.equal(isSafeToResend(Object.assign(new Error('x'), { code: 'RATE_LIMIT' })), true);
+    assert.equal(isSafeToResend(Object.assign(new Error('x'), { code: 'APP_NOT_RUNNING', notSent: true })), false);
+    assert.equal(isSafeToResend(Object.assign(new Error('x'), { code: 'TIMEOUT' })), false);
+    assert.equal(isSafeToResend(new Error('Connection to Agent Hub lost')), false);
 });
 
 test('smartChat: derives the engine from a "provider:engine" name and forwards it to chat', async () => {

@@ -10,6 +10,7 @@ import {
     getEnabledProviders, getByokStorePath, isProviderEnabled,
     getAgentHubToken, getAgentHubPort, getFileReferenceEnabled,
     readFileContents, buildMessageWithFiles, toolResponse, toolError, checkDisabled,
+    fileReadingBlocked, getAgentHubPortInfo,
 } from '../../src/mcp/helpers.js';
 
 
@@ -139,6 +140,40 @@ test('readFileContents: returns empty string when file reference is disabled', (
     const f = path.join(root, 'a.js');
     fs.writeFileSync(f, 'x');
     assert.equal(readFileContents([f]), '');
+});
+
+test('readFileContents: secret values are hidden before the content is used', () => {
+    const f = path.join(root, 'config.js');
+    fs.writeFileSync(f, 'const key = "AKIAIOSFODNN7EXAMPLE";\nconst port = 8080;\n');
+    const out = readFileContents([f]);
+    assert.ok(!out.includes('AKIAIOSFODNN7EXAMPLE'));
+    assert.match(out, /const key = "\[REDACTED\]";/);
+    assert.match(out, /const port = 8080;/);
+    assert.match(out, /secret values replaced/);
+});
+
+test('fileReadingBlocked: only when files are named and reading is turned off', () => {
+    const real = path.join(root, 'a.js');
+    fs.writeFileSync(real, 'const a = 1;');
+    assert.equal(fileReadingBlocked([real]), null);
+    assert.equal(fileReadingBlocked([`${real}:1-1`]), null, 'a line range still names the same file');
+    const missing = fileReadingBlocked([path.join(root, 'missing.js')]);
+    assert.equal(missing.isError, true, 'a file that does not exist is an error, not placeholder text');
+    assert.match(missing.content[0].text, /not found/);
+    write('settings.json', { fileReferenceEnabled: false });
+    assert.equal(fileReadingBlocked([]), null);
+    assert.equal(fileReadingBlocked(undefined), null);
+    const blocked = fileReadingBlocked(['a.js']);
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.content[0].text, /Reading files is turned off/);
+    assert.equal(fileReadingBlocked('C:/x/file.txt').isError, true);
+});
+
+test('getAgentHubPortInfo: returns the advertised port and pid', () => {
+    write('ipc-port.json', { port: 19224, pid: 4321 });
+    assert.deepEqual(getAgentHubPortInfo(), { port: 19224, pid: 4321 });
+    write('ipc-port.json', { port: 19224 });
+    assert.deepEqual(getAgentHubPortInfo(), { port: 19224, pid: null });
 });
 
 test('buildMessageWithFiles: prepends file content, or returns the message unchanged when none', () => {

@@ -298,9 +298,22 @@
         return s3ObjectUrl;
     }
 
+    var _activeController = null;
+    var _userAborted = false;
+
+    function abort() {
+        var c = _activeController;
+        _activeController = null;
+        if (!c) return false;
+        _userAborted = true;
+        try { c.abort(); } catch (e) { }
+        return true;
+    }
+
     async function send(message, engine, attachments, sessionId) {
         // Isolate this conversation's follow-up thread before building params.
         activateSession(sessionId);
+        _userAborted = false;
 
         var sessionToken = _getSessionToken();
         var frontendUuid = _uuid();
@@ -360,6 +373,7 @@
         };
 
         var controller = new AbortController();
+        _activeController = controller;
         var timeoutId = setTimeout(function () { controller.abort(); }, TIMEOUT);
 
         try {
@@ -392,28 +406,36 @@
             }
 
             return result;
+        } catch (e) {
+            if (e && e.name === 'AbortError') {
+                throw new Error(_userAborted ? 'Request cancelled by user' : 'Perplexity did not answer in time (timed out)');
+            }
+            throw e;
         } finally {
             // Always clear the abort timer — on success, on !res.ok, AND on a
             // mid-stream parse throw (previously leaked a 360s timer on throw).
             clearTimeout(timeoutId);
+            if (_activeController === controller) _activeController = null;
         }
     }
 
 
     function newConversation(sessionId) {
-        var sessionsToDelete = sessionId ? [sessionId] : ['default', 'mcp-session', _currentSessionId].filter(Boolean);
+        var sessionsToDelete = sessionId ? [sessionId] : ['default', 'mcp-session'];
         for (var s = 0; s < sessionsToDelete.length; s++) {
             delete _sessions[sessionsToDelete[s]];
         }
-        _currentSessionId = null;
-        _lastBackendUuid = null;
-        _sessionToken = null;
+        if (!_currentSessionId || sessionsToDelete.indexOf(_currentSessionId) !== -1) {
+            _currentSessionId = null;
+            _lastBackendUuid = null;
+            _sessionToken = null;
+        }
         try {
             localStorage.setItem('proxima_perplexity_sessions', JSON.stringify(_sessions));
         } catch (e) { }
         console.log('[Proxima Perplexity] Conversation reset:', sessionId || 'default & mcp');
     }
 
-    window.__proximaPerplexity = { send: send, newConversation: newConversation, uploadFileToPerplexity: uploadFileToPerplexity };
+    window.__proximaPerplexity = { send: send, abort: abort, newConversation: newConversation, uploadFileToPerplexity: uploadFileToPerplexity };
     console.log('[Proxima] Perplexity engine loaded');
 })();

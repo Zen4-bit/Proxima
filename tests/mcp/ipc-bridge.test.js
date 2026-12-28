@@ -114,7 +114,49 @@ test('IPCClient: scans upward and connects when the base port is refused', async
 test('IPCClient.connect: throws a clear error when nothing is listening', async () => {
     const port = await freePort(); // guaranteed free
     const client = new IPCClient(port);
-    await assert.rejects(() => client.send('x'), /connect|running|Agent Hub/i);
+    await assert.rejects(() => client.send('x'), /Proxima app is not running/);
+});
+
+test('IPCClient: a character split across two packets arrives intact', async () => {
+    const text = 'नमस्ते दुनिया 👋';
+    const server = startProtocolServer((req, sock) => {
+        const buf = Buffer.from(JSON.stringify({ requestId: req.requestId, response: text }) + '\n', 'utf8');
+        const cut = buf.indexOf(Buffer.from('म', 'utf8')) + 1;
+        sock.write(buf.subarray(0, cut));
+        setTimeout(() => sock.write(buf.subarray(cut)), 30);
+    });
+    const port = await listen(server);
+    const client = new IPCClient(port);
+    try {
+        const res = await client.send('sendMessage', 'claude', {});
+        assert.equal(res.response, text);
+    } finally {
+        client.disconnect();
+        await closeServer(server);
+    }
+});
+
+test('IPCClient: when the app recorded a pid that is gone, it fails fast with a plain message', async () => {
+    const port = await freePort();
+    const client = new IPCClient(port, null, { portSource: () => ({ port, pid: 999999999 }) });
+    const started = Date.now();
+    await assert.rejects(() => client.send('x'), (e) => e.code === 'APP_NOT_RUNNING' && /Proxima app is not running/.test(e.message) && e.notSent === true);
+    assert.ok(Date.now() - started < 1000, 'no port scan when the app is known to be closed');
+});
+
+test('IPCClient: the advertised port is tried first', async () => {
+    const server = startProtocolServer((req, sock) => {
+        sock.write(JSON.stringify({ requestId: req.requestId, ok: true }) + '\n');
+    });
+    const port = await listen(server);
+    const client = new IPCClient(port + 50, null, { portSource: () => ({ port, pid: process.pid }) });
+    try {
+        assert.equal((await client.send('x')).ok, true);
+        assert.equal(client.port, port);
+    } finally {
+        client.disconnect();
+        await closeServer(server);
+    }
 });
 
 test('IPCClient: a heartbeat does NOT resolve the request; the real reply does', async () => {

@@ -8,7 +8,7 @@
 
 **Run frontier LLMs directly inside Cursor, VS Code, Windsurf, or Claude Desktop using free browser login sessions or local offline providers. Ships with a self-healing Python agent, multi-agent delegation, and cross-session memory.**
 
-[![Version](https://img.shields.io/badge/Version-v5.5.0-555555?style=for-the-badge&logo=semver)](https://github.com/Zen4-bit/Proxima/releases)
+[![Version](https://img.shields.io/badge/Version-v6.0.0-555555?style=for-the-badge&logo=semver)](https://github.com/Zen4-bit/Proxima/releases)
 [![Platform](https://img.shields.io/badge/Windows%20·%20macOS%20·%20Linux-475569?style=for-the-badge&logo=electron&logoColor=white)](https://github.com/Zen4-bit/Proxima)
 [![Website](https://img.shields.io/badge/Website-proximamcp.in-d4af37?style=for-the-badge&logo=google-chrome&logoColor=white)](https://www.proximamcp.in)
 [![Sponsor](https://img.shields.io/badge/Sponsor-Proxima-d05c87?style=for-the-badge&logo=github-sponsors&logoColor=white)](https://github.com/sponsors/Zen4-bit)
@@ -35,12 +35,12 @@
   - [2. BYOK (Bring Your Own Key) Routing](#2-byok-bring-your-own-key-routing)
 - [Sponsor Wall](#sponsor-wall)
 - [Meet Proxima Agent](#meet-proxima-agent)
+  - [How to Connect](#how-to-connect)
   - [Core Agent Capabilities](#core-agent-capabilities)
-  - [A Real-World Agent Scenario](#a-real-world-agent-scenario)
-  - [Gated Execution Safety](#gated-execution-safety)
+  - [Permission Control](#permission-control)
 - [State, Memory & Prompt Management](#state-memory--prompt-management)
   - [Context Tracking & Prompt Routing](#context-tracking--prompt-routing)
-  - [Local SQLite Memory Engines](#local-sqlite-memory-engines)
+  - [Agent Memory (local)](#agent-memory-local)
 - [Quick Start](#quick-start)
   - [1. Prerequisites](#1-prerequisites)
   - [2. Install & Start](#2-install--start)
@@ -89,19 +89,12 @@ Proxima serves as a local development gateway that centralizes and runs all your
 ## Interface Preview
 
 <p align="center">
-  <b>Proxima Status Dashboard</b>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
   <b>Configuration & Settings</b>
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <b>Proxima Agent Permissions</b>
   <br/>
-  <img src="assets/proxima-provider.png" width="49.5%" alt="Proxima Status Dashboard" />
   <img src="assets/proxima-settings.png" width="49.5%" alt="Configuration & Settings" />
-  <br/>
-  <img src="assets/proxima-agent-web.png" width="49.5%" alt="Agent Website" />
-  <img src="assets/proxima-agent.png" width="49.5%" alt="Agent Execution" />
-  <br/>
-  <b>Agent Website</b>
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-  <b>Agent Execution</b>
+  <img src="assets/proxima-agent-permissions.png" width="49.5%" alt="Proxima Agent Permissions" />
 </p>
 
 ---
@@ -121,9 +114,9 @@ Proxima supports two primary modes to power your editor and agent integrations:
 
 ### 2. BYOK (Bring Your Own Key) Routing
 *   **Broad Model Support:** Support for OpenAI, Anthropic, Google, DeepSeek, Groq, xAI, OpenRouter, Together, Fireworks, Mistral, and NVIDIA.
-*   **Local Offline Hardware:** Intercepts configurations to run local models via **Ollama** or **LM Studio**.
-*   **Secure Storage:** Keys are saved locally using your operating system's native keychain vault (via Electron's SafeStorage).
-*   **Local Brain Integration:** Automatically applies context compaction, factual recall, and prompt-injection screening.
+*   **Local Offline Hardware:** Intercepts configurations to run local models via **Ollama** or **LM Studio** (plain `http://` addresses work).
+*   **Auto Model:** Leave a provider on Auto and Proxima uses a current model for it. It moves to another model only when the provider reports the chosen one as unavailable or overloaded, never after a timeout or a key error.
+*   **Secure Storage:** Keys are saved locally using your operating system's native keychain vault (via Electron's SafeStorage). If the keychain is unavailable, the key is stored unencrypted and Proxima says so when you save it.
 
 ---
 
@@ -167,65 +160,55 @@ Multiple AI agents in one shared chat — not one assistant, but a whole team. D
 
 ## Meet Proxima Agent
 
-The repository contains `proxima-agent/`, a local Python assistant. It executes codebase edits, runs test suites, and drives browser tasks by routing LLM calls through Proxima. This allows the agent to run completely free using your website providers or with custom API keys via BYOK mode.
+Proxima Agent lets **ChatGPT, Claude, Gemini or any other MCP client work on your own computer**. Turn it on in the Proxima app and you get a personal link. Add that link to the AI app as a custom connector (MCP server), and the AI can read and edit your files, run commands, drive a browser, use desktop apps and more, while you stay in control of every action from the Proxima app.
+
+The agent runs on your PC. The link works on any network (home Wi-Fi, mobile hotspot, office) with nothing to set up, and it works whenever Proxima is open. The link can change when Proxima restarts; the app tells you when it does, so you can paste the new one into your AI apps.
+
+### How to Connect
+
+1. Open **Settings → Proxima Agent** and turn on **Agent link**.
+2. Copy your link.
+3. Add it in the AI app:
+   * **ChatGPT:** Plugins → **+** → *Add custom MCP server* → paste the link → sign-in *None* → Create.
+   * **Claude:** Settings → Connectors → *Add custom connector* → paste the link.
+   * **Gemini:** gemini.google.com → Connected apps → add a custom app → paste the link (not available in every country yet).
+   * **Others:** any app that can connect to an MCP server → add a remote / custom MCP server → paste the link → sign-in *None* if asked.
+
+> The link is made with a free Cloudflare Quick Tunnel (Proxima downloads Cloudflare's official `cloudflared` the first time). If that is not available, Proxima falls back to localhost.run over SSH, and then to a direct link through your router when it supports UPnP.
 
 ### Core Agent Capabilities
 
-*   **Self-Healing Debugging Loop:** Executes code, captures terminal and test-suite errors, and iteratively refactors the codebase until all tests pass.
-*   **Autonomous Browser Control:** Drives Chrome instances via Chrome DevTools Protocol (CDP) to interact with frontends, verify UI layouts, and test user flows.
-*   **Dynamic Skill Generation:** Writes custom Python helper scripts on the fly, tests them, and packages them into reusable runtime skills (`skills.db`) to expand its capabilities.
-*   **Symbol-Mapped Codebase Analysis:** Maps local files, builds class/function symbol hierarchies, and isolates relevant code blocks to handle large context limits efficiently.
+*   **Files & Code:** read, write and edit files (edits return a diff and a syntax check), search across projects, find definitions and references, check what a change affects, rename symbols, lint, and edit-then-test in one call.
+*   **Terminal & Python:** run commands with exit codes, keep dev servers running in the background, and run Python in a persistent session with every helper preloaded, so many steps fit in one call.
+*   **Browser:** a dedicated Chrome window that keeps your logins. Open pages, click by visible text, fill forms, upload files, answer the page's pop-up questions, read pages as Markdown or as structured records, take screenshots. Each step waits until the page has finished loading and returns the page state afterwards.
+*   **Desktop Apps:** control other apps through accessibility APIs, with mouse, keyboard and on-screen text reading (OCR) as a fallback.
+*   **Memory:** remembers your preferences, reusable skills and per-site lessons across chats (local SQLite in `~/.proxima-agent`).
+*   **Second Opinions:** ask the other AI models connected in Proxima (session or BYOK) from inside a task.
 
-### A Real-World Agent Scenario
+### Permission Control
 
-Imagine you instruct the agent: *"Find the bug in my token verification module, patch it, and verify that the authentication tests pass."*
+Tools are grouped into categories (files, code, git, terminal, Python, browser, desktop, screen, internet, memory, other AIs, system info). Every category starts on **Always allow**, so everyday work runs without prompts; in the Proxima app you can switch any category to **Ask** or **Block**. When the agent needs permission, Proxima shows a prompt with **Allow once**, **Deny** and **Always allow**.
 
-Here is the exact trace of how Proxima Agent executes this task:
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor User
-    participant Agent as Proxima Agent
-    participant Code as Codebase
-    participant Test as Test Suite
-    participant Browser as Chrome (CDP)
-    participant Audit as Reviewer Agent
-
-    User->>Agent: "Find the bug in token verification..."
-    Agent->>Code: 1. Ingest files & build symbol map
-    Agent->>Test: 2. Run test suite to capture failure trace
-    Agent->>Code: 3. Synthesize & write code patch
-    Agent->>Browser: 4. Emulate login & verify user flow
-    Agent->>Audit: 5. Spawn sub-agent to audit security
-    Agent->>User: 6. Request approval (present diff & logs)
-```
-
-### Gated Execution Safety
-The agent is bound by customizable safety permissions:
-*   **Full Auto:** Executes all file writes and terminal commands instantly.
-*   **Smart:** Auto-approves reading/searching but prompts you before running commands or overwriting code.
-*   **Suggest:** Shows proposed code diffs and command lines, waiting for your manual approval.
+Risky actions, such as deleting files, installing software, stopping programs, changing system settings, force-pushing Git history, payments, or hidden/encoded commands, are detected inside commands and Python code and **always ask first**, even in an always-allowed category, unless you allow that kind of action too. Deleted files go to the Recycle Bin by default.
 
 ---
 
 ## State, Memory & Prompt Management
 
-To keep workflows fast and context accurate, Proxima features separate prompt and memory systems depending on the active routing engine.
-
 ### Context Tracking & Prompt Routing
 
-*   **Session Mode:** In this mode, the target provider website (e.g., ChatGPT, Claude) maintains the active conversation state. Sending a massive system prompt containing 40+ tool definitions on every message would bloat the browser's context window, increasing latency and cost. Instead, Proxima runs a fast local classifier every turn. It dynamically analyzes your task and injects only the necessary tool references and relevant self-generated procedural hints.
-*   **BYOK & Local Mode:** Proxima's prompt compiler manages the message payload lifecycle for custom API keys and offline endpoints. It formats the conversation history, applies system instructions dynamically, and executes a context compaction loop to summarize older chat turns, preventing token limit errors during large developer prompts.
+*   **Session Mode:** the provider website (ChatGPT, Claude, Gemini, Perplexity) keeps the conversation state; Proxima sends each message into the logged-in session.
+*   **BYOK & Local Mode:** the message history your client sends goes to the provider API as given. Proxima converts roles, images and tool calls into each provider's format.
 
-### Local SQLite Memory Engines
+### Agent Memory (local)
 
-Proxima maintains four separate, local, SQLite-backed databases (`~/.proxima-agent/*.db`) to enable cross-session statefulness:
+Proxima Agent keeps its memory on your PC in `~/.proxima-agent`:
 
-*   **Conversation Vault (`vault.db`):** Tracks session lineage (supporting parent-child structures for multi-agent forks) and stores message histories securely.
-*   **Insight Store (`insights.db`):** Extracts and stores cross-session user preferences, workspace patterns, and environmental facts to prevent repetitive setups.
-*   **Experience Learning (`memory.db`):** Automatically caches compilation errors, syntax exceptions, and the edits that resolved them. The agent queries this history during self-healing loops to apply proven fixes instantly.
-*   **Procedural Skills (`skills.db`):** Caches and evaluates custom script actions generated during tasks. The agent evaluates new skills through a Bayesian priority model, promoting them to "proven" or demoting/deprecating them based on Exponential Moving Average (EMA) success rates.
+*   **Facts (`insights.db`):** preferences and project details the AI chose to remember.
+*   **Lessons (`memory.db`):** what finally worked on a specific site or app (selectors, menu paths, commands).
+*   **Skills (`skills.db`):** reusable procedures. Skills that keep working are promoted to "proven"; ones that fail are retired, based on an exponential moving average of their success.
+*   **Learned fixes (`learned_fixes.json`):** recoveries that worked after a tool failed, offered as tips when the same failure happens again.
+*   **Code index (`code-index/`):** functions, classes and imports of the projects you work on, for the code tools. It is kept here, never inside your project, and refreshed automatically when files change.
 
 ---
 
@@ -238,7 +221,7 @@ Follow these steps to configure and connect Proxima to your local environment.
 | Platform | Requirements |
 | :--- | :--- |
 | **Node.js** | Version 18+ (Required to run the main server process) |
-| **Python** | Version 3.10+ (Only required for the Proxima Agent) |
+| **Python** | Version 3.11+ (Only required for the Proxima Agent) |
 | **OS** | Windows · macOS · Linux support |
 
 ### 2. Install & Start
@@ -253,7 +236,7 @@ npm install
 npm start
 ```
 
-> 💡 **Windows Users:** You can also download and run the latest `.exe` installer directly from the [Releases](https://github.com/Zen4-bit/Proxima/releases) page.
+> 💡 **Installers:** You can also download the latest installer from the [Releases](https://github.com/Zen4-bit/Proxima/releases) page: `.exe` for Windows, `.dmg` for macOS (`arm64` for Apple Silicon, `x64` for Intel), `.AppImage` or `.deb` for Linux. The installers are not signed yet. On Windows, choose **More info → Run anyway**. On macOS, if the app is reported as damaged or can't be opened, run `xattr -cr /Applications/Proxima.app` once in Terminal.
 
 Once the desktop app opens:
 1. **Session mode:** Log into ChatGPT, Claude, Gemini, or Perplexity in their respective tabs.
@@ -282,9 +265,9 @@ Add this server configuration block to your editor's MCP configuration settings 
 
 ## Troubleshooting
 
-### Python 3.10+ Environment shows "Error" or "Missing"
+### Python 3.11+ Environment shows "Error" or "Missing"
 
-**Symptoms:** The Diagnostics panel shows a red ✗ next to *Python 3.10+ Environment* even though Python is installed on your system.
+**Symptoms:** The Diagnostics panel shows a red ✗ next to *Python 3.11+ Environment* even though Python is installed on your system.
 
 **Cause:** On Windows, the app installs to `C:\Program Files\Proxima` which is a protected directory. During first-time setup, `pip install` needs to write temporary files in the source folder and fails with "Access is denied" for standard (non-admin) users.
 
@@ -307,7 +290,7 @@ Make sure Python is on your system PATH:
 - **Windows:** During Python installation, check **"Add Python.exe to PATH"** at the bottom of the installer. If you missed it, re-run the installer → *Modify* → check the PATH option.
 - **macOS / Linux:** Run `python3 --version` in a terminal. If not found, install via [python.org](https://www.python.org/downloads/) or your package manager.
 
-Proxima requires **Python 3.10 or higher**.
+Proxima requires **Python 3.11 or higher**.
 
 ---
 
@@ -334,12 +317,12 @@ graph TD
     subgraph CoreEngine [Proxima Core Process - Electron]
         HTTPServer["HTTP Server :3210<br/>(OpenAI REST & WS)"]
         MessageBus["handleMCPRequest()<br/>(Central Message Bus)"]
-        PythonAgent["Local Agent Runtime<br/>(python-env)"]
+        PythonAgent["Proxima Agent<br/>(personal HTTPS MCP link, python-env)"]
     end
 
     subgraph RoutingEngines [Routing Engines]
         SessionMode["Session Mode<br/>(Browser Manager & background BrowserViews)"]
-        BYOKMode["BYOK Mode<br/>(BYOK Router & Context Pipeline)"]
+        BYOKMode["BYOK Mode<br/>(BYOK Router)"]
     end
 
     subgraph Providers [AI Providers]
@@ -353,7 +336,8 @@ graph TD
     MCPIndex --> ToolHandlers
     ToolHandlers -->|IPC TCP:19222| MessageBus
     HTTPServer --> MessageBus
-    PythonAgent --> MessageBus
+    WebApps["ChatGPT / Claude / Gemini / Perplexity apps"] -->|HTTPS personal link| PythonAgent
+    PythonAgent -->|ask_ai| MessageBus
     MessageBus --> SessionMode
     MessageBus --> BYOKMode
     SessionMode -->|Session Compliance| WebSessions
@@ -370,12 +354,6 @@ For **Session Mode**, Proxima loads each provider inside isolated `BrowserView` 
 
 #### Worker Control Protocol (WCP)
 The Agent's workflow engine uses an internal command protocol (WCP) for multi-step task delegation, research routing, and temporary state management across sub-agents. See [docs/architecture.md](docs/architecture.md) for protocol details.
-
-#### BYOK Local Brain & Context Pipeline
-When **BYOK Mode** is active, Proxima utilizes a local intelligence buffer:
-*   **Factual Recall & Experience Log:** Stores previous code errors, terminal exceptions, and successful fixes in an encrypted SQLite database to avoid repeating programming mistakes.
-*   **Context Compaction Pipeline:** Uses token-estimation and cheap pruning heuristics (`byok/context/`) to summarize long conversation loops when approaching provider limits (preventing out-of-context crashes).
-*   **Ollama/LM Studio Bridge:** Intercepts unknown custom provider configurations and loops them through standard OpenAI-compatible endpoints to support offline, local hardware execution.
 
 Read [docs/architecture.md](docs/architecture.md) for structural diagrams and [docs/MIGRATION-v5.0-to-v5.5.md](docs/MIGRATION-v5.0-to-v5.5.md) for v5.0.0 → v5.5.0 upgrade notes.
 
@@ -446,7 +424,7 @@ The following signature capabilities represent Proxima's custom orchestration lo
 | Tool | Description |
 | :-- | :-- |
 | `deep_search` | Typed search: `web` · `reddit` · `github` · `news` · `math` · `academic` · `factcheck` · `stats` |
-| `ddg_search` | Free DuckDuckGo link search (no provider needed) |
+| `ddg_search` | Free web link search: DuckDuckGo, with Bing as backup (no provider needed) |
 | `web_scrape` | URL → Markdown (SSRF-guarded) |
 | `get_ui_reference` | Fetch UI design references |
 
@@ -492,7 +470,7 @@ The following signature capabilities represent Proxima's custom orchestration lo
 
 | Tool | Description |
 | :-- | :-- |
-| `clear_cache` | Clear internal caches |
+| `clear_cache` | Clear internal caches (chat answers are not cached, so this is rarely needed) |
 | `show_window` | Show the Proxima dashboard window |
 | `hide_window` | Hide the Proxima dashboard window |
 | `toggle_window` | Toggle Proxima window visibility |
@@ -516,13 +494,9 @@ GET  /v1/functions             # Function catalog
 GET  /v1/stats                 # Per-provider response statistics
 POST /v1/conversations/new     # Reset conversation memory for a provider
 
-# BYOK brain endpoints
+# BYOK endpoints
 GET  /v1/byok/keys             # BYOK key management
 GET  /v1/byok/models           # BYOK model management
-GET  /v1/brain/recall          # Cross-session recall
-GET  /v1/brain/experience      # Learned experiences
-GET  /v1/brain/skills          # Stored skills
-GET  /v1/brain/stats           # Brain statistics
 
 GET  /api/status               # Server status (returns active bound port & providers)
 GET  /                         # Interactive documentation & Battle Mode Chat Widget
@@ -542,7 +516,14 @@ curl http://localhost:3210/v1/chat/completions \
 
 *   **Model Selection:** Accepts `auto`, core provider names (`claude`, `chatgpt`, `gemini`, `perplexity`), sub-engines (e.g. `gemini:pro`, `gemini:argon`), dynamically discovered model slugs (queried via `GET /v1/models`), or multi-provider arrays `["claude", "chatgpt"]`.
 *   **Thinking Controls:** Optional `thinking_level` (`default`, `low`, `medium`, `high`) or OpenAI-compatible `reasoning_effort`.
-*   **Cancellation:** Send `POST /v1/cancel` with optional `{"provider": "gemini"}` to abort in-flight generations immediately.
+*   **Function Defaults:** With no model (or `auto`), `search` and URL `analyze` use Perplexity and `code` / `security_audit` use Claude when those are turned on; otherwise the best available model answers.
+*   **Web-Chat History:** In session mode the web chat keeps its own history, so Proxima sends only the newest user message (plus your system message on the first turn). Use `conversation_id` to keep separate threads apart.
+*   **Cancellation:** Send `POST /v1/cancel` with optional `{"provider": "gemini"}` to abort in-flight generations immediately. A client that disconnects before its answer arrives stops only its own request.
+
+### Authentication & Access
+
+*   **API key (optional):** After you create a key in Proxima, send it as `Authorization: Bearer <key>` or `x-api-key: <key>`. WebSocket clients that cannot set headers (browsers) can add `?api_key=<key>` to the URL. The CLI and SDKs read `PROXIMA_API_KEY`, or the key saved by the app on the same computer.
+*   **Localhost only:** Requests must be addressed to `localhost`, `127.0.0.1` or `[::1]`, which blocks DNS-rebinding pages. To use another host name (for example through a local proxy), list it in `PROXIMA_ALLOWED_HOSTS` (comma-separated). Browser pages from other origins need `PROXIMA_ALLOWED_ORIGINS`.
 
 ---
 
@@ -557,7 +538,7 @@ The gateway hosts interactive documentation at `http://localhost:3210` with an e
 
 ## WebSocket
 
-Real-time bidirectional streaming at `ws://localhost:3210/ws` (requires REST API enabled).
+Real-time bidirectional streaming at `ws://localhost:3210/ws` (requires REST API enabled). When an API key is set, connect to `ws://localhost:3210/ws?api_key=<key>` or send the `Authorization` header.
 
 ```javascript
 const ws = new WebSocket("ws://localhost:3210/ws");
@@ -612,7 +593,9 @@ proxima new <provider>          # reset a conversation
 proxima models | status | stats
 ```
 
-**Flags:** `-m/--model`, `--json`, `--file`, `--to`, `--from`, `-q/--question`
+**Flags:** `-m/--model`, `--json`, `--file` (repeatable), `--to`, `--from`, `-q/--question`, `--thinking`
+
+**Environment:** `PROXIMA_API_KEY` (only when an API key is set; read from the app if unset), `PROXIMA_REST_PORT`, `PROXIMA_HOST`
 
 ---
 
@@ -625,8 +608,8 @@ proxima models | status | stats
 **Python**
 
 ```python
-# Requires: pip install requests
-# Copy sdk/proxima.py into your project
+# pip install "git+https://github.com/Zen4-bit/Proxima.git#subdirectory=sdk/python"
+# or, from a clone of this repo: pip install ./sdk/python
 from proxima import Proxima
 
 client = Proxima()
@@ -659,10 +642,10 @@ console.log(res.text);
 
 | Principle | Implementation |
 | :--- | :--- |
-| **Local-first** | MCP/IPC (`:19222`) and REST/WS (`:3210`) bind to `127.0.0.1`. Nothing exposed to the internet. |
+| **Local-first** | MCP/IPC (`:19222`) and REST/WS (`:3210`) bind to `127.0.0.1`. Only the Proxima Agent link, when you turn it on, is reachable from the internet: HTTPS, served from your PC, behind a long secret path that you can regenerate or delete. |
 | **Credential isolation** | Session mode reuses existing browser logins — no passwords saved. BYOK keys are encrypted in your OS keychain (SafeStorage). |
 | **No telemetry** | Only your explicit queries go to the providers you choose. |
-| **Gated execution** | The agent executes code by design, protected by permission modes and a safety gate. |
+| **Gated execution** | Every agent tool belongs to a permission category (Ask / Always allow / Block). Risky actions such as deletes, installs or system changes always ask first unless you allow them. |
 | **SSRF protection** | `web_scrape` and the agent's web fetcher are SSRF-guarded. |
 
 > **Found a vulnerability?** Follow [SECURITY.md](SECURITY.md) — use GitHub Security Advisories, don't open a public issue.
@@ -683,8 +666,11 @@ Proxima loads secure, isolated browser tabs (called BrowserViews) inside the bac
 ### Can I run local offline models?
 Yes. BYOK mode supports any OpenAI-compatible custom endpoints. You can run **Ollama** or **LM Studio** offline on your own machine and route all requests through Proxima.
 
-### Does the Python agent delete or modify my code automatically?
-No. By default, the agent runs in **Suggest** or **Smart** mode. It will show you exactly what changes it wants to make and wait for you to click "Approve" before modifying any files or running commands.
+### Can I hide Proxima with a keyboard shortcut?
+Yes. Open **Settings → General**, press **Set shortcut**, then press the keys you want: up to 3 keys, such as `Ctrl + Shift + K`, or an F-key on its own, such as `F9`. Pressing your shortcut anywhere on the computer hides Proxima completely, and pressing it again brings it back. Proxima and your connected AI apps keep working while it is hidden. Shortcuts that other apps rely on, like copy and paste, are not accepted.
+
+### Does the agent delete or modify my files without asking?
+It edits files without asking, as coding agents do, but it asks before deleting them. Every tool category starts on **Always allow**, so reading files, editing them and running commands need no prompt. Risky actions ask first: deleting files, formatting disks, shutting down or restarting the computer, installing or removing software, stopping programs, changing system settings, rewriting Git history, deleting database data, payments, and hidden or encoded code. Deletions go to the Recycle Bin. You can switch any category to **Ask** or **Block** at any time.
 
 ---
 
@@ -724,7 +710,7 @@ See [LICENSE](LICENSE) for the full license text and terms. For commercial licen
 
 <br/>
 
-**Proxima v5.5.0** — Making every AI work together
+**Proxima v6.0.0** — Making every AI work together
 
 Built by [**Zen4-bit**](https://github.com/Zen4-bit)
 

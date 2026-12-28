@@ -33,10 +33,6 @@ _safe_star_import("proxima_agent.tools.utils")
 
 _safe_star_import("proxima_agent.tools.attach")
 
-import os as _os
-if _os.environ.get("PROXIMA_BYOK_MODE") == "1":
-    _safe_star_import("proxima_agent.recall.brain_ops")
-
 _safe_star_import("proxima_agent.tools.tool_docs")
 
 try:
@@ -46,16 +42,11 @@ except ImportError as _e:
 
 try:
     from proxima_agent.tools.registry import (
-        import_for, quick_ref, capabilities, cost_of, side_effects_of,
+        import_for, quick_ref, capabilities, cost_of, side_effects_of, list_tools, describe_tool,
     )
     from proxima_agent.tools.registry import describe as describe_tool_meta
 except ImportError as _e:
     print(f"⚠ code_env: skipped 'registry' ({_e})", file=_sys.stderr)
-
-try:
-    from proxima_agent.prompt.dynamic_session_prompt import list_tools, describe_tool
-except ImportError as _e:
-    print(f"⚠ code_env: skipped 'discovery' ({_e})", file=_sys.stderr)
 
 try:
     from proxima_agent.tools.health import tools_health, invalidate_cache

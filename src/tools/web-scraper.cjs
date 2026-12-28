@@ -6,37 +6,65 @@ const http = require('http');
 const dns = require('dns');
 const { URL } = require('url');
 
-function isPrivateIp(ip) {
-    if (!ip) return true;
-    let addr = String(ip).toLowerCase().trim();
-    const zone = addr.indexOf('%');
-    if (zone !== -1) addr = addr.slice(0, zone);
-
-    if (addr.startsWith('::ffff:')) {
-        const tail = addr.slice(7);
-        if (tail.includes('.')) return isPrivateIp(tail);
-    }
-
-    if (addr.includes(':')) {
-        if (addr === '::1' || addr === '::') return true;
-        if (addr.startsWith('fc') || addr.startsWith('fd')) return true;
-        if (addr.startsWith('fe8') || addr.startsWith('fe9') ||
-            addr.startsWith('fea') || addr.startsWith('feb')) return true;
-        return false;
-    }
-
+function isPrivateIpv4(addr) {
     const parts = addr.split('.');
     if (parts.length !== 4) return true;
-    const o = parts.map(n => parseInt(n, 10));
+    const o = parts.map(n => (/^\d{1,3}$/.test(n) ? parseInt(n, 10) : NaN));
     if (o.some(n => Number.isNaN(n) || n < 0 || n > 255)) return true;
     const [a, b] = o;
-    if (a === 127) return true;
-    if (a === 10) return true;
+    if (a === 0 || a === 10 || a === 127) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
     if (a === 169 && b === 254) return true;
     if (a === 100 && b >= 64 && b <= 127) return true;
-    if (a === 0) return true;
+    if (a === 192 && b === 0 && o[2] === 0) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a >= 224) return true;
+    return false;
+}
+
+// Expands an IPv6 address to 8 numbers; an embedded IPv4 tail is converted too.
+function ipv6Groups(addr) {
+    let text = addr;
+    const v4 = text.match(/^(.*:)(\d+\.\d+\.\d+\.\d+)$/);
+    if (v4) {
+        const o = v4[2].split('.').map(Number);
+        text = v4[1] + ((o[0] << 8) | o[1]).toString(16) + ':' + ((o[2] << 8) | o[3]).toString(16);
+    }
+    const halves = text.split('::');
+    if (halves.length > 2) return null;
+    const head = halves[0] ? halves[0].split(':') : [];
+    const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+    const fill = halves.length === 2 ? 8 - head.length - tail.length : 0;
+    if (fill < 0) return null;
+    const groups = [...head, ...Array(fill).fill('0'), ...tail].map(h => parseInt(h || '0', 16));
+    return groups.length === 8 && groups.every(g => g >= 0 && g <= 0xffff) ? groups : null;
+}
+
+function embeddedIpv4(groups, from) {
+    return [groups[from] >> 8, groups[from] & 255, groups[from + 1] >> 8, groups[from + 1] & 255].join('.');
+}
+
+function isPrivateIp(ip) {
+    if (!ip) return true;
+    let addr = String(ip).toLowerCase().trim().replace(/^\[|\]$/g, '');
+    const zone = addr.indexOf('%');
+    if (zone !== -1) addr = addr.slice(0, zone);
+
+    if (!addr.includes(':')) return isPrivateIpv4(addr);
+
+    const g = ipv6Groups(addr);
+    if (!g) return true;
+    if (g.slice(0, 7).every(x => x === 0) && g[7] <= 1) return true;           // :: and ::1
+    if (g.slice(0, 5).every(x => x === 0) && (g[5] === 0xffff || g[5] === 0)) {  // IPv4-mapped / compatible
+        return isPrivateIpv4(embeddedIpv4(g, 6));
+    }
+    if (g[0] === 0x64 && g[1] === 0xff9b) return isPrivateIpv4(embeddedIpv4(g, 6)); // NAT64
+    if (g[0] === 0x2002) return isPrivateIpv4(embeddedIpv4(g, 1));                 // 6to4
+    if ((g[0] & 0xfe00) === 0xfc00) return true;   // unique local fc00::/7
+    if ((g[0] & 0xffc0) === 0xfe80) return true;   // link local
+    if ((g[0] & 0xffc0) === 0xfec0) return true;   // site local
+    if ((g[0] & 0xff00) === 0xff00) return true;   // multicast
     return false;
 }
 
@@ -186,6 +214,21 @@ function decodeEntities(text) {
         .replace(/&#x([0-9a-f]+);/gi, (m, n) => String.fromCharCode(parseInt(n, 16)));
 }
 
+const READABLE_TYPES = /^(text\/|application\/(xhtml\+xml|xml|json|ld\+json|rss\+xml|atom\+xml)|$)/i;
+
+function decodeBody(buffer, contentType) {
+    let charset = (contentType.match(/charset\s*=\s*["']?([\w-]+)/i) || [])[1];
+    if (!charset) {
+        const head = buffer.subarray(0, 2048).toString('latin1');
+        charset = (head.match(/<meta[^>]+charset\s*=\s*["']?([\w-]+)/i) || [])[1];
+    }
+    try {
+        return new TextDecoder((charset || 'utf-8').toLowerCase(), { fatal: false }).decode(buffer);
+    } catch {
+        return buffer.toString('utf-8');
+    }
+}
+
 async function fetchUrl(url, options = {}) {
 
     const { parsed: parsedUrl, address, family } = await _resolveSafe(url);
@@ -193,6 +236,8 @@ async function fetchUrl(url, options = {}) {
     return new Promise((resolve, reject) => {
         const timeout = options.timeout || 15000;
         const maxSize = options.maxSize || 5 * 1024 * 1024;
+        let settled = false;
+        const fail = (err) => { if (!settled) { settled = true; reject(err); } };
 
         const client = parsedUrl.protocol === 'https:' ? https : http;
         const reqOptions = {
@@ -219,16 +264,24 @@ async function fetchUrl(url, options = {}) {
 
             if ([301, 302, 303, 307, 308].includes(res.statusCode) && res.headers.location) {
                 const redirects = (options._redirects || 0) + 1;
-                if (redirects > 5) { res.resume(); return reject(new Error('Too many redirects')); }
                 res.resume();
+                if (redirects > 5) return fail(new Error('Too many redirects'));
                 const newUrl = res.headers.location.startsWith('http')
                     ? res.headers.location
                     : new URL(res.headers.location, url).href;
+                settled = true;
                 return fetchUrl(newUrl, { ...options, _redirects: redirects }).then(resolve, reject);
             }
 
             if (res.statusCode >= 400) {
-                return reject(new Error(`HTTP ${res.statusCode}: ${url}`));
+                res.resume();
+                return fail(new Error(`HTTP ${res.statusCode}: ${url}`));
+            }
+
+            const contentType = res.headers['content-type'] || '';
+            if (!READABLE_TYPES.test(contentType.split(';')[0].trim())) {
+                res.resume();
+                return fail(new Error(`Not a web page (${contentType.split(';')[0]}): ${url}`));
             }
 
             const chunks = [];
@@ -238,25 +291,27 @@ async function fetchUrl(url, options = {}) {
                 totalSize += chunk.length;
                 if (totalSize > maxSize) {
                     req.destroy();
-                    reject(new Error(`Response too large (>${Math.round(maxSize / 1024 / 1024)}MB)`));
+                    return fail(new Error(`Response too large (>${Math.round(maxSize / 1024 / 1024)}MB)`));
                 }
                 chunks.push(chunk);
             });
 
             res.on('end', () => {
-                const body = Buffer.concat(chunks).toString('utf-8');
+                if (settled) return;
+                settled = true;
+                const body = decodeBody(Buffer.concat(chunks), contentType);
                 resolve({
                     url: url,
                     statusCode: res.statusCode,
-                    contentType: res.headers['content-type'] || '',
+                    contentType,
                     html: body,
                     size: totalSize,
                 });
             });
         });
 
-        req.on('error', (e) => reject(new Error(`Fetch failed: ${e.message}`)));
-        req.on('timeout', () => { req.destroy(); reject(new Error('Request timeout')); });
+        req.on('error', (e) => fail(new Error(`Fetch failed: ${e.message}`)));
+        req.on('timeout', () => { req.destroy(); fail(new Error('Request timeout')); });
         req.end();
     });
 }
@@ -280,4 +335,4 @@ async function scrapeUrl(url, options = {}) {
     };
 }
 
-module.exports = { scrapeUrl, fetchUrl, htmlToMarkdown, isBlockedHost, isPrivateIp, assertSafeUrl, _resolveSafe };
+module.exports = { scrapeUrl, fetchUrl, htmlToMarkdown, decodeEntities, isBlockedHost, isPrivateIp, assertSafeUrl, _resolveSafe };

@@ -32,6 +32,9 @@ ipcMain.handle('init-provider', async (event, provider) => {
 });
 
 ipcMain.handle('show-provider', async (event, provider) => {
+    const currentUrl = () => {
+        try { return browserManager.getCurrentUrl(provider); } catch (e) { return ''; }
+    };
     try {
         const win = typeof mainWindow === 'function' ? mainWindow() : mainWindow;
         const bounds = await win.webContents.executeJavaScript(`
@@ -51,9 +54,9 @@ ipcMain.handle('show-provider', async (event, provider) => {
         `);
 
         browserManager.showProvider(provider, bounds);
-        return { success: true, provider };
+        return { success: true, provider, url: currentUrl() };
     } catch (e) {
-        return { success: false, error: e.message };
+        return { success: false, error: e.message, url: currentUrl() };
     }
 });
 

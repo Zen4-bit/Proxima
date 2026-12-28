@@ -1,9 +1,5 @@
-"""Proxima — Tool Registry.
-Central metadata catalog and discovery engine for all agent tools.
-"""
+"""Catalog of the Python tool APIs available in run_python."""
 from __future__ import annotations
-
-from typing import Optional
 
 TOOL_REGISTRY: dict[str, dict] = {
     "browser": {
@@ -17,7 +13,6 @@ TOOL_REGISTRY: dict[str, dict] = {
             "press", "hotkey", "scroll_down", "tabs",
         ],
         "description": "CDP browser control with persistent logins",
-        "works_in": ["session", "byok"],
         "cost": "medium",
         "side_effects": "network",
         "parallel_safe": [],
@@ -31,7 +26,6 @@ TOOL_REGISTRY: dict[str, dict] = {
             "elements", "screenshot", "click_menu",
         ],
         "description": "Desktop app control via accessibility APIs (pywinauto/Atspi/AppleScript)",
-        "works_in": ["session", "byok"],
         "cost": "cheap",
         "side_effects": "none",
         "parallel_safe": [],
@@ -46,7 +40,6 @@ TOOL_REGISTRY: dict[str, dict] = {
             "windows", "context", "active_window",
         ],
         "description": "Unified window-aware control with smart fallback chain (Direct → Parent → Coord → OCR)",
-        "works_in": ["session", "byok"],
         "cost": "medium",
         "side_effects": "none",
         "parallel_safe": [],
@@ -61,7 +54,6 @@ TOOL_REGISTRY: dict[str, dict] = {
         ],
         "key_methods": [],
         "description": "File read/write/edit/copy/move operations",
-        "works_in": ["session", "byok"],
         "cost": "cheap",
         "side_effects": "modifies_files",
         "parallel_safe": ["read_file", "read_file_raw"],
@@ -76,7 +68,6 @@ TOOL_REGISTRY: dict[str, dict] = {
         ],
         "key_methods": [],
         "description": "Text search, file discovery, directory traversal",
-        "works_in": ["session", "byok"],
         "cost": "cheap",
         "side_effects": "none",
         "parallel_safe": ["search_text", "grep", "dir_tree", "tree", "glob_files", "find_files", "file_stats", "list_dir"],
@@ -90,7 +81,6 @@ TOOL_REGISTRY: dict[str, dict] = {
         ],
         "key_methods": [],
         "description": "Static analysis, linting, code inspection",
-        "works_in": ["session", "byok"],
         "cost": "medium",
         "side_effects": "none",
         "parallel_safe": ["lint", "syntax_check", "find_functions", "validate_project", "diff_files", "get_imports"],
@@ -102,11 +92,10 @@ TOOL_REGISTRY: dict[str, dict] = {
             "repo_status", "repo_health", "analyze_project",
             "find_definition", "find_references", "get_impacted_files",
             "get_impacted_tests", "find_callers", "find_implementations",
-            "rename_symbol", "compress_context", "autonomous_repair_loop"
+            "rename_symbol", "compress_context", "autonomous_repair_loop",
         ],
         "key_methods": [],
         "description": "Repository intelligence and semantic code navigation",
-        "works_in": ["session", "byok"],
         "cost": "medium",
         "side_effects": "modifies_files",
         "parallel_safe": ["repo_status", "repo_health", "analyze_project", "find_definition", "find_references", "get_impacted_files", "get_impacted_tests", "find_callers", "find_implementations", "compress_context"],
@@ -120,7 +109,6 @@ TOOL_REGISTRY: dict[str, dict] = {
         ],
         "key_methods": [],
         "description": "Git version control operations",
-        "works_in": ["session", "byok"],
         "cost": "cheap",
         "side_effects": "modifies_files",
         "parallel_safe": ["git_status", "git_diff", "git_log", "git_blame", "git_branch"],
@@ -133,7 +121,6 @@ TOOL_REGISTRY: dict[str, dict] = {
         ],
         "key_methods": [],
         "description": "Shell command execution (sync, async, PowerShell)",
-        "works_in": ["session", "byok"],
         "cost": "expensive",
         "side_effects": "destructive",
         "parallel_safe": [],
@@ -146,7 +133,6 @@ TOOL_REGISTRY: dict[str, dict] = {
         ],
         "key_methods": [],
         "description": "HTTP requests and file downloads",
-        "works_in": ["session", "byok"],
         "cost": "medium",
         "side_effects": "network",
         "parallel_safe": ["http_get", "download"],
@@ -160,7 +146,6 @@ TOOL_REGISTRY: dict[str, dict] = {
         ],
         "key_methods": [],
         "description": "Screen/image text extraction (Windows OCR → Tesseract fallback)",
-        "works_in": ["session", "byok"],
         "cost": "expensive",
         "side_effects": "none",
         "parallel_safe": ["read_screen", "read_region", "read_image", "find_text_on_screen"],
@@ -174,43 +159,16 @@ TOOL_REGISTRY: dict[str, dict] = {
         ],
         "key_methods": [],
         "description": "Screenshots, workspace paths, JSON I/O, environment vars",
-        "works_in": ["session", "byok"],
         "cost": "cheap",
         "side_effects": "none",
         "parallel_safe": ["screenshot", "workspace", "json_read", "system_info", "env_get"],
     },
-    "attach": {
-        "module": "proxima_agent.tools.attach",
-        "class": None,
-        "functions": ["attach"],
-        "key_methods": [],
-        "description": "Queue files/images for model to read natively on next message",
-        "works_in": ["session", "byok"],
-        "cost": "cheap",
-        "side_effects": "none",
-        "parallel_safe": ["attach"],
-    },
-    "brain": {
-        "module": "proxima_agent.recall.brain_ops",
-        "class": None,
-        "functions": [
-            "remember", "forget", "memories",
-            "learn_fix", "save_skill", "list_skills", "brain_stats",
-        ],
-        "key_methods": [],
-        "description": "Persistent cross-session memory and experience learning",
-        "works_in": ["byok"],
-        "cost": "cheap",
-        "side_effects": "modifies_files",
-        "parallel_safe": ["memories", "list_skills", "brain_stats"],
-    },
-    "tool_docs": {
-        "module": "proxima_agent.prompt.tool_docs",
+    "help": {
+        "module": "proxima_agent.tools.help_docs",
         "class": None,
         "functions": ["fetch_help"],
         "key_methods": [],
-        "description": "On-demand detailed API reference for any tool category",
-        "works_in": ["session", "byok"],
+        "description": "Detailed API reference for browser, desktop, shell, file, screen and repo tools",
         "cost": "cheap",
         "side_effects": "none",
         "parallel_safe": ["fetch_help"],
@@ -220,8 +178,7 @@ TOOL_REGISTRY: dict[str, dict] = {
         "class": None,
         "functions": ["verify"],
         "key_methods": [],
-        "description": "Proof-based task verification: url_match, content_contains, file_exists, file_contains, element_exists, custom",
-        "works_in": ["session", "byok"],
+        "description": "Proof-based checks: url_match, content_contains, file_exists, file_contains, element_exists, custom",
         "cost": "cheap",
         "side_effects": "none",
         "parallel_safe": ["verify"],
@@ -229,24 +186,11 @@ TOOL_REGISTRY: dict[str, dict] = {
 }
 
 
-def list_tools(mode: Optional[str] = None) -> list[str]:
-    """Lists available tool categories, optionally filtered by mode."""
-    if mode is None:
-        return sorted(TOOL_REGISTRY.keys())
-    return sorted(
-        name for name, info in TOOL_REGISTRY.items()
-        if mode in info["works_in"]
-    )
-
-
 def describe(category: str) -> dict:
     """Returns metadata for a specific tool category."""
     if category not in TOOL_REGISTRY:
         available = ", ".join(sorted(TOOL_REGISTRY.keys()))
-        raise KeyError(
-            f"Unknown tool category: '{category}'. "
-            f"Available: {available}"
-        )
+        raise KeyError(f"Unknown tool category: '{category}'. Available: {available}")
     return TOOL_REGISTRY[category].copy()
 
 
@@ -268,10 +212,10 @@ def import_for(category: str) -> str:
     return "\n".join(parts) if parts else f"import {module}"
 
 
-def quick_ref(mode: Optional[str] = None) -> str:
-    """Generates a compact quick-reference of tools for prompt injection."""
+def quick_ref() -> str:
+    """Compact one-line-per-category reference."""
     lines = []
-    for name in list_tools(mode):
+    for name in sorted(TOOL_REGISTRY):
         info = TOOL_REGISTRY[name]
         callables = []
         if info.get("class"):
@@ -285,13 +229,8 @@ def quick_ref(mode: Optional[str] = None) -> str:
     return "\n".join(lines)
 
 
-def capabilities(mode: str) -> dict[str, dict]:
-    """Returns all tools available for a specific mode."""
-    return {
-        name: info.copy()
-        for name, info in TOOL_REGISTRY.items()
-        if mode in info["works_in"]
-    }
+def capabilities() -> dict[str, dict]:
+    return {name: info.copy() for name, info in TOOL_REGISTRY.items()}
 
 
 def cost_of(category: str) -> str:
@@ -310,3 +249,37 @@ def parallel_safe_set() -> frozenset[str]:
     for info in TOOL_REGISTRY.values():
         safe.update(info.get("parallel_safe", []))
     return frozenset(safe)
+
+
+def list_tools() -> str:
+    lines = ["Python tool categories (call describe_tool('name') for details):", ""]
+    for name in sorted(TOOL_REGISTRY):
+        info = TOOL_REGISTRY[name]
+        lines.append(f"  {name:12s} {info['description']}")
+        lines.append(f"  {'':12s} {import_for(name).splitlines()[0]}")
+    return "\n".join(lines)
+
+
+_HELP_ALIASES = {"files": "file", "search": "file", "utils": "file", "computer": "screen",
+                 "ocr": "screen", "code": "repo_intel", "git": "shell", "network": "shell"}
+
+
+def describe_tool(category: str) -> str:
+    """Import line, key calls and detailed help for one category; never raises."""
+    name = (category or "").lower().strip()
+    if name not in TOOL_REGISTRY:
+        available = ", ".join(sorted(TOOL_REGISTRY))
+        return f"Unknown category '{category}'. Available: {available}"
+    info = TOOL_REGISTRY[name]
+    calls = info.get("key_methods") or info.get("functions") or []
+    out = [f"{name}: {info['description']}", import_for(name)]
+    if calls:
+        out.append("Key calls: " + ", ".join(calls))
+    try:
+        from .help_docs import fetch_help
+        detail = fetch_help(_HELP_ALIASES.get(name, name), "all")
+        if not detail.startswith("Environment"):
+            out += ["", detail]
+    except Exception:
+        pass
+    return "\n".join(out)

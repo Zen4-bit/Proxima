@@ -3,6 +3,10 @@
 
 import fs from 'fs';
 import path from 'path';
+import { redactSecrets } from '../utils/secrets.js';
+import userData from '../utils/user-data.cjs';
+
+export const FILE_READING_OFF = 'Reading files is turned off in Proxima (Settings → General → "Let coding tools read your files").';
 
 export function getEnabledProviders(dirname) {
 
@@ -43,42 +47,7 @@ export function getEnabledProviders(dirname) {
 }
 
 export function getUserDataFilePath(filename) {
-    if (process.env.PROXIMA_DATA_DIR) {
-        return path.join(process.env.PROXIMA_DATA_DIR, filename);
-    }
-    const home = process.env.HOME || '';
-    let base;
-    if (process.platform === 'win32') {
-        base = process.env.APPDATA || path.join(process.env.USERPROFILE || home, 'AppData', 'Roaming');
-    } else if (process.platform === 'darwin') {
-        base = path.join(home, 'Library', 'Application Support');
-    } else {
-        base = process.env.XDG_CONFIG_HOME || path.join(home, '.config');
-    }
-    const packagedDir = path.join(base, 'Proxima');
-    const devDir = path.join(base, 'proxima');
-    try {
-        if (fs.existsSync(base)) {
-            const entries = fs.readdirSync(base);
-            const hasPackaged = entries.includes('Proxima');
-            const hasDev = entries.includes('proxima');
-            if (hasPackaged && !hasDev) return path.join(packagedDir, filename);
-            if (hasDev && !hasPackaged) return path.join(devDir, filename);
-            if (hasPackaged && hasDev) {
-                const fileP = path.join(packagedDir, filename);
-                const fileD = path.join(devDir, filename);
-                const exP = fs.existsSync(fileP);
-                const exD = fs.existsSync(fileD);
-                if (exP && !exD) return fileP;
-                if (exD && !exP) return fileD;
-                if (exP && exD) {
-                    return fs.statSync(fileP).mtimeMs > fs.statSync(fileD).mtimeMs ? fileP : fileD;
-                }
-                return fs.statSync(packagedDir).mtimeMs > fs.statSync(devDir).mtimeMs ? fileP : fileD;
-            }
-        }
-    } catch {}
-    return path.join(devDir, filename);
+    return userData.getUserDataFile(filename);
 }
 
 export function getByokStorePath() {
@@ -109,13 +78,21 @@ export function getAgentHubToken() {
 
 
 export function getAgentHubPort() {
+    const info = getAgentHubPortInfo();
+    return info ? info.port : null;
+}
+
+export function getAgentHubPortInfo() {
     try {
         const portFilePath = getUserDataFilePath('ipc-port.json');
 
         if (fs.existsSync(portFilePath)) {
             const data = JSON.parse(fs.readFileSync(portFilePath, 'utf8'));
             const port = parseInt(data.port, 10);
-            if (Number.isInteger(port) && port > 0 && port <= 65535) return port;
+            if (Number.isInteger(port) && port > 0 && port <= 65535) {
+                const pid = parseInt(data.pid, 10);
+                return { port, pid: Number.isInteger(pid) && pid > 0 ? pid : null };
+            }
         }
     } catch (e) {
 
@@ -137,6 +114,39 @@ export function getFileReferenceEnabled() {
     return true;
 }
 
+
+const BINARY_EXTS = new Set([
+    '.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.pdf',
+    '.doc', '.docx', '.xls', '.xlsx', '.zip', '.tar', '.gz', '.mp3', '.mp4'
+]);
+
+function _plainPath(entry) {
+    const m = String(entry || '').match(/^(.+):(\d+)-(\d+)$/);
+    return m ? m[1] : String(entry || '');
+}
+
+function _unreadable(paths) {
+    const bad = [];
+    for (const p of paths) {
+        const file = _plainPath(p);
+        try {
+            const st = fs.statSync(file);
+            if (!st.isFile()) bad.push(`${file} (not a file)`);
+            else fs.accessSync(file, fs.constants.R_OK);
+        } catch (e) {
+            bad.push(e && e.code === 'ENOENT' ? `${file} (not found)` : `${file} (cannot be read)`);
+        }
+    }
+    return bad;
+}
+
+export function nonTextFilesError(files) {
+    const named = [files].flat().filter((p) => typeof p === 'string' && p.trim());
+    const binary = named.filter((p) => BINARY_EXTS.has(path.extname(_plainPath(p)).toLowerCase()));
+    if (binary.length === 0) return null;
+    return toolError(new Error(`This tool reads text files only, so it cannot use: ${binary.join(', ')}. ` +
+        'Use ask_chatgpt, ask_claude or ask_gemini to send images or documents.'));
+}
 
 export function readFileContents(filePaths) {
     if (!filePaths || filePaths.length === 0) return '';
@@ -178,7 +188,8 @@ export function readFileContents(filePaths) {
             }
 
             let fileName = path.basename(actualPath);
-            let fileContent = fs.readFileSync(actualPath, 'utf8');
+            const safe = redactSecrets(fs.readFileSync(actualPath, 'utf8'));
+            let fileContent = safe.text;
 
             if (startLine && endLine) {
                 const lines = fileContent.split('\n');
@@ -187,6 +198,9 @@ export function readFileContents(filePaths) {
                 const end = Math.min(totalLines, endLine);
                 fileContent = lines.slice(start, end).join('\n');
                 fileName = `${path.basename(actualPath)} (lines ${startLine}-${endLine} of ${totalLines})`;
+            }
+            if (safe.count > 0) {
+                fileName += ` — secret values replaced with [REDACTED]`;
             }
 
             let formattedContent;
@@ -204,6 +218,15 @@ export function readFileContents(filePaths) {
     }
 
     return contents.join('\n\n');
+}
+
+export function fileReadingBlocked(...paths) {
+    const named = paths.flat().filter((p) => typeof p === 'string' && p.trim());
+    if (named.length === 0) return null;
+    if (!getFileReferenceEnabled()) return toolError(new Error(FILE_READING_OFF));
+    const bad = _unreadable(named);
+    if (bad.length) return toolError(new Error(`Could not read ${bad.join(', ')}. Check the path and try again.`));
+    return null;
 }
 
 export function buildMessageWithFiles(message, files) {

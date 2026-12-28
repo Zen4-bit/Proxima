@@ -1,9 +1,4 @@
-"""Tests for proxima_agent.config — endpoints, workspace, limits, BYOK keys.
-
-CONFIG_PATH is a module constant resolved from ~/.proxima-agent at import time,
-so tests patch config.CONFIG_PATH to a throwaway temp file. No real user config
-is read or written.
-"""
+"""Tests for proxima_agent.config."""
 import os
 import tempfile
 import unittest
@@ -69,74 +64,18 @@ class TestConfigRoundTrip(unittest.TestCase):
 
     def test_defaults_when_no_file(self):
         cfg = config.load_config()
-        self.assertEqual(cfg["model"], "gemini")
-        # api_url is always normalized to 127.0.0.1.
-        self.assertNotIn("localhost", cfg["api_url"])
+        self.assertEqual(cfg["max_exec_output_chars"], 15000)
 
     def test_save_then_load_merges_over_defaults(self):
-        config.save_config({"model": "claude", "temperature": 0.1})
+        config.save_config({"max_exec_output_chars": 500, "extra": True})
         cfg = config.load_config()
-        self.assertEqual(cfg["model"], "claude")
-        self.assertEqual(cfg["temperature"], 0.1)
-        # Untouched defaults survive the merge.
-        self.assertEqual(cfg["max_tool_iterations"], 50)
+        self.assertEqual(cfg["max_exec_output_chars"], 500)
+        self.assertTrue(cfg["extra"])
 
-    def test_standard_models_and_fallback(self):
-        config.save_config({"model": "gemini:argon"})
-        self.assertEqual(config.load_config()["model"], "gemini:argon")
-
-        config.save_config({"model": "gemini:pro"})
-        self.assertEqual(config.load_config()["model"], "gemini:pro")
-
-        config.save_config({"model": "gemini:flash"})
-        self.assertEqual(config.load_config()["model"], "gemini:flash")
-
-        config.save_config({"model": "gemini:latest"})
-        self.assertEqual(config.load_config()["model"], "gemini:latest")
-
-        config.save_config({"model": "gemini:auto"})
-        self.assertEqual(config.load_config()["model"], "gemini:auto")
-
-        config.save_config({"model": "unknown-nonexistent"})
-        self.assertEqual(config.load_config()["model"], "auto")
-
-
-class TestBYOKKeys(unittest.TestCase):
-    def setUp(self):
-        self._tmp = tempfile.mkdtemp()
-        self._path = os.path.join(self._tmp, "config.json")
-        self._patcher = patch.object(config, "CONFIG_PATH", self._path)
-        self._patcher.start()
-
-    def tearDown(self):
-        self._patcher.stop()
-
-    def test_save_and_get_valid_key(self):
-        config.save_agent_byok_key("chatgpt", "sk-abcdefg")
-        self.assertEqual(config.get_agent_byok_key("chatgpt"), "sk-abcdefg")
-
-    def test_invalid_provider_rejected(self):
-        with self.assertRaises(ValueError):
-            config.save_agent_byok_key("notaprovider", "sk-abcdefg")
-
-    def test_short_key_rejected(self):
-        with self.assertRaises(ValueError):
-            config.save_agent_byok_key("chatgpt", "abc")
-
-    def test_list_status_reports_configured_providers(self):
-        config.save_agent_byok_key("gemini", "sk-geminikey")
-        status = config.list_agent_byok_keys()
-        self.assertTrue(status["gemini"])
-        self.assertFalse(status["chatgpt"])
-
-    def test_remove_key_also_clears_saved_model(self):
-        config.save_agent_byok_key("groq", "sk-groqkey")
-        config.save_agent_byok_model("groq", "llama-3.1")
-        self.assertEqual(config.get_agent_byok_model("groq"), "llama-3.1")
-        config.remove_agent_byok_key("groq")
-        self.assertIsNone(config.get_agent_byok_key("groq"))
-        self.assertIsNone(config.get_agent_byok_model("groq"))
-
+    def test_corrupt_file_falls_back_to_defaults(self):
+        with open(self._path, "w", encoding="utf-8") as f:
+            f.write("{not json")
+        self.assertEqual(config.load_config(), config.DEFAULT_CONFIG)
 
 if __name__ == "__main__":
     unittest.main()

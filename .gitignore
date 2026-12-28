@@ -56,7 +56,7 @@ build/offline/wheels/*
 src/enabled-providers.json
 *.session
 cookies-backup/
-Proxima/
+/Proxima/
 byok.json
 settings.json
 api-key.json

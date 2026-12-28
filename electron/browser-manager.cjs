@@ -3,6 +3,58 @@
 
 const { app, BrowserView, BrowserWindow, session, shell, webContents } = require('electron');
 const path = require('path');
+const { browserIdentity, applyClientHints } = require('./browser-identity.cjs');
+
+const PROVIDER_DOMAINS = {
+    perplexity: 'perplexity.ai',
+    chatgpt: 'chatgpt.com',
+    claude: 'claude.ai',
+    gemini: 'gemini.google.com'
+};
+
+const SIGN_IN_HOSTS = new Set([
+    'accounts.google.com', 'accounts.youtube.com', 'appleid.apple.com',
+    'login.microsoftonline.com', 'login.live.com', 'auth.openai.com', 'auth0.openai.com',
+]);
+
+function isSignInUrl(url, providerDomain) {
+    let parsed;
+    try { parsed = new URL(url); } catch (e) { return false; }
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    const pathname = parsed.pathname.toLowerCase();
+    if (SIGN_IN_HOSTS.has(host) || host.endsWith('.auth0.com')) return true;
+    if (host === 'github.com' && /^\/(login|session)(\/|$)/.test(pathname)) return true;
+    const ownSite = providerDomain && (host === providerDomain || host.endsWith('.' + providerDomain));
+    return !!ownSite && /\/(auth|login|signin|oauth)(\/|$)/.test(pathname);
+}
+
+const PERPLEXITY_LOGIN_CHECK = `
+    (async function() {
+        let signedOut = false;
+        try {
+            const stop = new AbortController();
+            const timer = setTimeout(() => stop.abort(), 5000);
+            try {
+                const res = await fetch('/api/auth/session', { credentials: 'include', cache: 'no-store', signal: stop.signal });
+                const type = String((res.headers && res.headers.get('content-type')) || '').toLowerCase();
+                if (res.ok && type.includes('json')) {
+                    const data = await res.json();
+                    if (data && typeof data === 'object' && data.user) return true;
+                    if (data === null || (typeof data === 'object' && !Array.isArray(data))) signedOut = true;
+                }
+            } finally {
+                clearTimeout(timer);
+            }
+        } catch (e) { }
+        if (signedOut) return false;
+        const SIGN_IN = /^(log ?in|sign ?in|sign ?up|create (an )?account)$/i;
+        const hasLoginBtn = Array.from(document.querySelectorAll('button, a'))
+            .some((b) => SIGN_IN.test(String(b.innerText || '').trim()));
+        if (hasLoginBtn) return false;
+        return !!document.querySelector('textarea') || !!document.querySelector('[contenteditable="true"]');
+    })()
+`;
 
 class BrowserManager {
     constructor(mainWindow) {
@@ -35,10 +87,10 @@ class BrowserManager {
             }
         };
 
-        // Must match Electron 33's bundled Chromium version for compatibility.
-        this.chromeVersion = '130.0.6723.191';
-        this.userAgent = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${this.chromeVersion} Safari/537.36`;
-        this.firefoxUserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0';
+        this.identity = browserIdentity();
+        this.chromeVersion = this.identity.chromeVersion;
+        this.userAgent = this.identity.chromeUserAgent;
+        this.firefoxUserAgent = this.identity.firefoxUserAgent;
 
         this.popupWebContentsIds = new Set();
 
@@ -69,10 +121,21 @@ class BrowserManager {
     }
 
     getStealthScript() {
+        const identity = (this && this.identity) || browserIdentity();
+        const id = {
+            platform: identity.platform,
+            navigatorPlatform: identity.navigatorPlatform,
+            highEntropy: identity.highEntropy,
+            brands: identity.brands,
+            fullVersionList: identity.fullVersionList,
+            chromeVersion: identity.chromeVersion,
+            webgl: identity.webgl,
+        };
         return `
             (function() {
                 'use strict';
                 try {
+                    const ID = ${JSON.stringify(id)};
                     Object.defineProperty(navigator, 'webdriver', { get: () => false, configurable: true });
 
                     // Avoid breaking polyfills like Claude Buffer.isBuffer
@@ -100,14 +163,14 @@ class BrowserManager {
                     if (!window.chrome.csi) window.chrome.csi = function() { return { pageT: performance.now(), startE: Date.now(), onloadT: Date.now() }; };
                     if (!window.chrome.loadTimes) window.chrome.loadTimes = function() { return { commitLoadTime: Date.now()/1000, connectionInfo: 'h2', finishDocumentLoadTime: Date.now()/1000, finishLoadTime: Date.now()/1000, firstPaintAfterLoadTime: 0, firstPaintTime: Date.now()/1000, navigationType: 'Other', npnNegotiatedProtocol: 'h2', requestTime: Date.now()/1000, startLoadTime: Date.now()/1000, wasAlternateProtocolAvailable: false, wasFetchedViaSpdy: true, wasNpnNegotiated: true }; };
 
-                    const navProps = {
-                        platform: 'Win32',
+                    const navProps = ID.navigatorPlatform ? { platform: ID.navigatorPlatform } : {};
+                    Object.assign(navProps, {
                         vendor: 'Google Inc.',
                         languages: ['en-US', 'en'],
                         hardwareConcurrency: navigator.hardwareConcurrency || 8,
                         deviceMemory: 8,
                         maxTouchPoints: 0,
-                    };
+                    });
                     Object.entries(navProps).forEach(([key, val]) => {
                         try { Object.defineProperty(navigator, key, { get: () => val, configurable: true }); } catch(e) {}
                     });
@@ -130,32 +193,28 @@ class BrowserManager {
                     } catch(e) {}
 
                     try {
-                        const brands = [
-                            { brand: "Chromium", version: "130" },
-                            { brand: "Google Chrome", version: "130" },
-                            { brand: "Not?A_Brand", version: "99" }
-                        ];
+                        const realUad = navigator.userAgentData;
+                        const brands = ID.brands;
+                        const platform = ID.platform;
+                        const ownValues = () => {
+                            const v = { brands, mobile: false, platform };
+                            const h = ID.highEntropy;
+                            if (h) { v.platformVersion = h.platformVersion; v.architecture = h.architecture; v.bitness = h.bitness; v.model = h.model; }
+                            v.uaFullVersion = ID.chromeVersion;
+                            v.fullVersionList = ID.fullVersionList;
+                            if (h) v.wow64 = h.wow64;
+                            return v;
+                        };
                         const uad = {
                             brands,
                             mobile: false,
-                            platform: "Windows",
-                            getHighEntropyValues: (hints) => Promise.resolve({
-                                brands,
-                                mobile: false,
-                                platform: "Windows",
-                                platformVersion: "15.0.0",
-                                architecture: "x86",
-                                bitness: "64",
-                                model: "",
-                                uaFullVersion: "130.0.6723.191",
-                                fullVersionList: [
-                                    { brand: "Chromium", version: "130.0.6723.191" },
-                                    { brand: "Google Chrome", version: "130.0.6723.191" },
-                                    { brand: "Not?A_Brand", version: "99.0.0.0" }
-                                ],
-                                wow64: false
-                            }),
-                            toJSON: function() { return { brands, mobile: false, platform: "Windows" }; }
+                            platform,
+                            getHighEntropyValues: (hints) => {
+                                const own = ownValues();
+                                if (ID.highEntropy || !realUad || typeof realUad.getHighEntropyValues !== 'function') return Promise.resolve(own);
+                                return realUad.getHighEntropyValues(hints).then((real) => Object.assign({}, real, own), () => own);
+                            },
+                            toJSON: function() { return { brands, mobile: false, platform }; }
                         };
                         Object.defineProperty(navigator, 'userAgentData', { get: () => uad, configurable: true });
                     } catch(e) {}
@@ -173,8 +232,8 @@ class BrowserManager {
                     try {
                         // Spoof software WebGL renderers
                         const _isSoftwareRenderer = (s) => typeof s === 'string' && /swiftshader|llvmpipe|basic render|software|microsoft basic/i.test(s);
-                        const _spoofVendor = 'Google Inc. (NVIDIA)';
-                        const _spoofRenderer = 'ANGLE (NVIDIA, NVIDIA GeForce GTX 1650 Direct3D11 vs_5_0 ps_5_0, D3D11)';
+                        const _spoofVendor = ID.webgl.vendor;
+                        const _spoofRenderer = ID.webgl.renderer;
                         const _patchGetParameter = (proto) => {
                             const orig = proto.getParameter;
                             proto.getParameter = function(param) {
@@ -320,15 +379,7 @@ class BrowserManager {
                 delete headers['sec-ch-ua-wow64'];
                 delete headers['sec-ch-ua-model'];
             } else {
-                headers['sec-ch-ua'] = '"Chromium";v="130", "Google Chrome";v="130", "Not?A_Brand";v="99"';
-                headers['sec-ch-ua-mobile'] = '?0';
-                headers['sec-ch-ua-platform'] = '"Windows"';
-                headers['sec-ch-ua-platform-version'] = '"15.0.0"';
-                headers['sec-ch-ua-full-version-list'] = '"Chromium";v="130.0.6723.191", "Google Chrome";v="130.0.6723.191", "Not?A_Brand";v="99.0.0.0"';
-                headers['sec-ch-ua-arch'] = '"x86"';
-                headers['sec-ch-ua-bitness'] = '"64"';
-                headers['sec-ch-ua-wow64'] = '?0';
-                headers['sec-ch-ua-model'] = '""';
+                applyClientHints(headers, this.identity);
             }
 
             delete headers['X-Electron-Version'];
@@ -435,21 +486,7 @@ class BrowserManager {
         view.webContents.setWindowOpenHandler(({ url, frameName, features }) => {
             console.log(`[${provider}] Popup requested:`, url.substring(0, 80));
 
-            const lowerUrl = url.toLowerCase();
-            const isAuthPopup =
-                lowerUrl.includes('accounts.google.com') ||
-                lowerUrl.includes('accounts.youtube.com') ||
-                lowerUrl.includes('appleid.apple.com') ||
-                lowerUrl.includes('login.microsoftonline.com') ||
-                lowerUrl.includes('login.live.com') ||
-                lowerUrl.includes('github.com') ||
-                lowerUrl.includes('auth0.com') ||
-                lowerUrl.includes('/auth/') ||
-                lowerUrl.includes('/login') ||
-                lowerUrl.includes('/signin') ||
-                lowerUrl.includes('/oauth');
-
-            if (isAuthPopup) {
+            if (isSignInUrl(url, PROVIDER_DOMAINS[provider])) {
                 this.openAuthPopup(provider, url);
                 return { action: 'deny' };
             }
@@ -488,17 +525,6 @@ class BrowserManager {
         ];
 
         view.webContents.on('console-message', (event, level, message) => {
-            if (message.startsWith('[Proxima ChatGPT Payload] ')) {
-                const fs = require('fs');
-                const path = require('path');
-                try {
-                    fs.writeFileSync(path.join(__dirname, '..', 'scratch_payload.json'), message.substring('[Proxima ChatGPT Payload] '.length), 'utf8');
-                    console.log('[DEBUG] ChatGPT payload dumped to scratch_payload.json');
-                } catch (err) {
-                    console.error('[DEBUG] Failed to dump payload:', err.message);
-                }
-            }
-
             if (level < 2) return;
 
             const msgLower = message.toLowerCase();
@@ -602,23 +628,18 @@ class BrowserManager {
 
         authWindow.loadURL(targetUrl);
 
+        let signedIn = false;
         authWindow.webContents.on('did-navigate', (event, navUrl) => {
             console.log(`[Auth ${provider}] Navigated to:`, navUrl.substring(0, 80));
 
-            const providerDomains = {
-                perplexity: 'perplexity.ai',
-                chatgpt: 'chatgpt.com',
-                claude: 'claude.ai',
-                gemini: 'gemini.google.com'
-            };
-
-            const domain = providerDomains[provider];
+            const domain = PROVIDER_DOMAINS[provider];
             let isComplete = false;
             try {
                 const parsedUrl = new URL(navUrl);
                 const h = parsedUrl.hostname;
                 // Check hostname matches exactly to prevent spoofing bypasses.
                 if (domain && (h === domain || h.endsWith('.' + domain))) {
+                    if (/\/(api\/auth\/)?callback/i.test(parsedUrl.pathname)) signedIn = true;
                     const path = parsedUrl.pathname.toLowerCase();
                     const isAuthPath =
                         path.includes('/auth/') ||
@@ -652,6 +673,7 @@ class BrowserManager {
             }
 
             if (isComplete) {
+                signedIn = true;
                 console.log(`[Auth ${provider}] Auth complete! Closing popup and reloading.`);
                 setTimeout(() => {
                     if (!authWindow.isDestroyed()) {
@@ -669,7 +691,7 @@ class BrowserManager {
             }
 
             const view = this.views.get(provider);
-            if (view && !view.webContents.isDestroyed()) {
+            if (signedIn && view && !view.webContents.isDestroyed()) {
                 console.log(`[${provider}] Loading home URL after auth:`, config.url);
                 view.webContents.loadURL(config.url);
             }
@@ -737,6 +759,17 @@ class BrowserManager {
         return view.webContents;
     }
 
+    getCurrentUrl(provider) {
+        let url = '';
+        try {
+            const wc = this.getWebContents(provider);
+            url = wc ? wc.getURL() : '';
+        } catch (e) {
+            url = '';
+        }
+        return url || (this.providers[provider] && this.providers[provider].url) || '';
+    }
+
     async executeScript(provider, script) {
         const webContents = this.getWebContents(provider);
         if (!webContents) throw new Error(`Provider ${provider} not initialized`);
@@ -766,15 +799,7 @@ class BrowserManager {
         try {
             switch (provider) {
                 case 'perplexity':
-                    return await webContents.executeJavaScript(`
-                        (function() {
-                            const buttons = Array.from(document.querySelectorAll('button, a'));
-                            const hasLoginBtn = buttons.some(b => b.innerText === 'Log in' || b.innerText === 'Sign Up');
-                            if (hasLoginBtn) return false;
-                            const hasInput = !!document.querySelector('textarea') || !!document.querySelector('[contenteditable="true"]');
-                            return !hasLoginBtn && hasInput;
-                        })()
-                    `);
+                    return (await webContents.executeJavaScript(PERPLEXITY_LOGIN_CHECK)) === true;
                 case 'chatgpt':
                     return await webContents.executeJavaScript(`
                         (async function() {
@@ -878,3 +903,5 @@ class BrowserManager {
 }
 
 module.exports = BrowserManager;
+module.exports.isSignInUrl = isSignInUrl;
+module.exports.PERPLEXITY_LOGIN_CHECK = PERPLEXITY_LOGIN_CHECK;

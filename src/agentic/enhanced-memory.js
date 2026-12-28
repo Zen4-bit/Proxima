@@ -1,11 +1,10 @@
 // Proxima — Enhanced Memory.
-// Manages cross-session message history, project contexts, and global facts backed by atomic disk writes.
 
 import fs from 'fs';
 import path from 'path';
 import { getDataDir } from '../utils/paths.js';
 
-const MEMORY_FILE = path.join(getDataDir(), 'enhanced-memory.json');
+const LEGACY_MEMORY_FILE = path.join(getDataDir(), 'enhanced-memory.json');
 const MAX_MEMORY_ENTRIES = 500;
 const MAX_SUMMARY_LENGTH = 200;
 
@@ -14,9 +13,6 @@ class EnhancedMemory {
         this.sessions = {};
         this.projectContexts = {};
         this.globalFacts = [];
-        this._saveTimer = null;
-        this._saveDelayMs = 1000;
-        this._load();
     }
 
     getOrCreateSession(sessionId) {
@@ -203,71 +199,20 @@ class EnhancedMemory {
     }
 
     _scheduleSave() {
-        if (this._saveTimer) {
-            clearTimeout(this._saveTimer);
-        }
-        this._saveTimer = setTimeout(() => {
-            this._saveTimer = null;
-            this._save();
-        }, this._saveDelayMs);
-        if (typeof this._saveTimer.unref === 'function') {
-            this._saveTimer.unref();
-        }
-    }
-
-
-    _save() {
-        try {
-            if (this._saveTimer) {
-                clearTimeout(this._saveTimer);
-                this._saveTimer = null;
-            }
-            const dir = path.dirname(MEMORY_FILE);
-            if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-
-            const data = {
-                sessions: this.sessions,
-                projectContexts: this.projectContexts,
-                globalFacts: this.globalFacts,
-                lastSaved: Date.now(),
-            };
-
-
-            const tmpFile = `${MEMORY_FILE}.tmp-${process.pid}-${Date.now()}`;
-            try {
-                fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2));
-                fs.renameSync(tmpFile, MEMORY_FILE);
-            } catch (writeErr) {
-
-                try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch (_) { }
-                throw writeErr;
-            }
-        } catch (e) {
-
-            console.error('[EnhancedMemory] Save failed:', e.message);
-        }
-    }
-
-    _load() {
-        try {
-            if (fs.existsSync(MEMORY_FILE)) {
-                const data = JSON.parse(fs.readFileSync(MEMORY_FILE, 'utf-8'));
-                this.sessions = data.sessions || {};
-                this.projectContexts = data.projectContexts || {};
-                this.globalFacts = data.globalFacts || [];
-            }
-        } catch (e) {
-
-            console.error('[EnhancedMemory] Load failed, starting fresh:', e.message);
-            try {
-                if (fs.existsSync(MEMORY_FILE)) {
-                    fs.renameSync(MEMORY_FILE, `${MEMORY_FILE}.corrupt-${Date.now()}`);
-                }
-            } catch (_) {
-
-            }
-        }
+        // No-op: memory is not persisted.
     }
 }
 
-export { EnhancedMemory };
+function removeLegacyMemoryFile() {
+    try {
+        for (const name of fs.readdirSync(path.dirname(LEGACY_MEMORY_FILE))) {
+            if (name === 'enhanced-memory.json' || name.startsWith('enhanced-memory.json.')) {
+                fs.rmSync(path.join(path.dirname(LEGACY_MEMORY_FILE), name), { force: true });
+            }
+        }
+    } catch (e) {
+        // Missing folder or locked file.
+    }
+}
+
+export { EnhancedMemory, removeLegacyMemoryFile };

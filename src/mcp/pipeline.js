@@ -8,6 +8,14 @@ import { AGENT_STATE } from '../agentic/agent-state.js';
 import { withRetry } from '../retry/retry-engine.js';
 import { contextMiddleware, recordContextUse } from '../agentic/context7-middleware.js';
 
+// Chat messages are not idempotent: retry only if unsent or rate-limited.
+export function isSafeToResend(err) {
+    if (!err) return false;
+    if (err.code === 'APP_NOT_RUNNING') return false;
+    if (err.notSent === true) return true;
+    return err.code === 'RATE_LIMIT';
+}
+
 export function createSmartChat(deps) {
     const {
         allProviders, getOrCreateProvider, agentState, lifecycle,
@@ -76,9 +84,10 @@ export function createSmartChat(deps) {
 
         let response;
         try {
+            // useCache = false: provider chats are stateful, so repeats must reach the provider.
             response = await withRetry(
-                () => providerInstance.chat(processedMessage, true, options.filePath, engineOverride, options.thinking_level || options.thinkingLevel),
-                { maxRetries: 2, baseDelay: 1, label: providerName }
+                () => providerInstance.chat(processedMessage, false, options.filePath, engineOverride, options.thinking_level || options.thinkingLevel),
+                { maxRetries: 2, baseDelay: 2, label: providerName, retryIf: isSafeToResend }
             );
             smartRouterV2.recordSuccess(providerName, Date.now() - span.startedAt);
         } catch (err) {

@@ -78,17 +78,17 @@ console.log(models);
 ## API Reference
 
 ### `new Proxima(options)`
-- `baseUrl` *(string, optional)*: Gateway base URL. When omitted, automatically resolves via `rest-port.json` in user data directory or falls back to `http://localhost:3210`.
-- `apiKey` *(string, optional)*: Bearer authentication token if API key protection is enabled in Proxima.
+- `baseUrl` *(string, optional)*: Gateway base URL. When omitted, automatically resolves via `rest-port.json` in user data directory or falls back to `http://127.0.0.1:3210`.
+- `apiKey` *(string, optional)*: Bearer authentication token if API key protection is enabled in Proxima. Defaults to `PROXIMA_API_KEY`, then to the key saved by the app on this computer.
 - `model` *(string, optional, default: `'auto'`)*: Default model fallback.
-- `timeout` *(number, optional, default: `120000`)*: Request timeout in milliseconds.
-- `maxRetries` *(number, optional, default: `3`)*: Automatic retry attempts on transient network failures.
+- `timeout` *(number, optional, default: `360000`)*: Request timeout in milliseconds. A request that times out is not sent again, because Proxima may still be answering it.
+- `maxRetries` *(number, optional, default: `3`)*: Attempts when Proxima refuses the connection (for example while the app is starting). Other network errors are not retried.
 
 ### Methods
 
 | Method | Parameters | Description |
 |---|---|---|
-| `ai.chat(message, options)` | `message: string`, `options?: { model, thinking_level, reasoning_effort }` | Send prompt to provider. Returns `ProximaResponse`. |
+| `ai.chat(message, options)` | `message: string`, `options?: { model, thinking_level, reasoning_effort, stream, onChunk }` | Send prompt to provider. Returns `ProximaResponse`. With `stream: true`, `onChunk(text)` receives each piece as it arrives. |
 | `ai.getModels()` | None | Returns array of discovered and available models. |
 | `ai.getFunctions()` | None | Returns gateway function catalog. |
 | `ai.getStats()` | None | Returns per-provider performance and latency statistics. |

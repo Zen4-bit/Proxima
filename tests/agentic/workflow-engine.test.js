@@ -104,6 +104,33 @@ test('active workflows are released after completion (no leak)', async () => {
     assert.equal(engine._recent[0].status, WORKFLOW_STATUS.COMPLETED);
 });
 
+test('with recordMetrics off the engine leaves router stats to the chat function', async () => {
+    const router = makeRouter();
+    const engine = new WorkflowEngine({ smartRouter: router, recordMetrics: false });
+    await engine.execute({
+        name: 'm',
+        steps: [{ task: 'one', provider: 'gemini' }],
+        input: '',
+        chatFn: async () => 'ok',
+        enabledProviders: new Set(['gemini']),
+    });
+    assert.equal(router.calls.success.length, 0);
+});
+
+test('a step provider name is matched case-insensitively', async () => {
+    const seen = [];
+    const engine = new WorkflowEngine({ smartRouter: makeRouter() });
+    const result = await engine.execute({
+        name: 'case',
+        steps: [{ task: 'one', provider: ' Claude ' }],
+        input: '',
+        chatFn: async (provider) => { seen.push(provider); return 'ok'; },
+        enabledProviders: new Set(['claude', 'gemini']),
+    });
+    assert.deepEqual(seen, ['claude']);
+    assert.equal(result.steps[0].autoRouted, false);
+});
+
 test('exposes WORKFLOW_STATUS and TASK_STATUS enums', () => {
     assert.equal(WORKFLOW_STATUS.COMPLETED, 'completed');
     assert.equal(TASK_STATUS.DONE, 'done');

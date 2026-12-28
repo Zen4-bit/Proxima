@@ -8,8 +8,13 @@ export function register(server, deps) {
         z, toolResponse, toolError,
         smartChat, readFileContents, resolveProvider,
     } = deps;
+    const fileReadingBlocked = deps.fileReadingBlocked || (() => null);
+    const nonTextFilesError = deps.nonTextFilesError || (() => null);
 
-    const runPrompt = createPromptRunner({ resolveProvider, smartChat, toolResponse, toolError });
+    const basePrompt = createPromptRunner({ resolveProvider, smartChat, toolResponse, toolError });
+    const runPrompt = (pn, taskType, build, files = []) =>
+        fileReadingBlocked(files) || nonTextFilesError(files) || basePrompt(pn, taskType, build);
+    const NO_CODE = 'No code provided. Pass the code in "code" or file paths in "files".';
 
 
     const ANALYSIS = Object.freeze({
@@ -52,8 +57,9 @@ export function register(server, deps) {
             const lang = language ? ` (${language})` : '';
             const fileContent = readFileContents(files);
             const fullCode = fileContent ? `${fileContent}\n\n${code || ''}` : (code || '');
+            if (!fullCode.trim()) return { error: NO_CODE };
             return `Explain this code${lang} in detail, line by line:\n\n${fullCode}`;
-        })
+        }, files)
     );
 
     server.registerTool('generate_code', {
@@ -87,8 +93,9 @@ export function register(server, deps) {
             const g = goal ? ` for ${goal}` : '';
             const fileContent = readFileContents(files);
             const fullCode = fileContent ? `${fileContent}\n\n${code || ''}` : (code || '');
+            if (!fullCode.trim()) return { error: NO_CODE };
             return `Optimize this code${g}. Show before/after with explanations:\n\n${fullCode}`;
-        })
+        }, files)
     );
 
     server.registerTool('review_code', {
@@ -106,8 +113,9 @@ export function register(server, deps) {
             const ctx = context ? ` Context: ${context}` : '';
             const fileContent = readFileContents(files);
             const fullCode = fileContent ? `${fileContent}\n\n${code || ''}` : (code || '');
+            if (!fullCode.trim()) return { error: NO_CODE };
             return `Review this code for bugs, security issues, performance, and best practices.${ctx}\n\n${fullCode}`;
-        })
+        }, files)
     );
 
     server.registerTool('solve', {
@@ -125,7 +133,7 @@ export function register(server, deps) {
             const context = files && files.length > 0 ? (readFileContents(files) || '') : '';
             const langHint = language ? ` (Language: ${language})` : '';
             return `You are a senior software engineer. Solve this task completely.${langHint}\n\nTASK: ${task}\n${context ? `\nCODE CONTEXT:\n${context}` : ''}\n\nProvide:\n1. Brief analysis of the problem\n2. Complete working solution with full code\n3. Explanation of key decisions\n4. Any edge cases or gotchas to watch for\n\nBe thorough and production-ready. Do not use placeholder code.`;
-        })
+        }, files)
     );
 
     server.registerTool('fix_error', {
@@ -142,7 +150,7 @@ export function register(server, deps) {
         runPrompt(pn, 'coding', () => {
             const fileContent = file ? (readFileContents([file]) || '') : '';
             return `You are a debugging expert. Fix this error completely.\n\nERROR:\n${error}\n${ctx ? `\nCONTEXT: ${ctx}` : ''}${fileContent ? `\nSOURCE CODE:\n${fileContent}` : ''}\n\nProvide:\n1. ROOT CAUSE: Why this error happens (be specific)\n2. FIX: The exact code changes needed (show before/after)\n3. PREVENTION: How to prevent this in the future\n4. FULL FIXED CODE: Complete corrected code ready to use\n\nDo not give vague advice. Give the exact fix.`;
-        })
+        }, [file])
     );
 
     server.registerTool('build_architecture', {
@@ -173,11 +181,11 @@ export function register(server, deps) {
     }, async ({ file, framework, focus, provider: pn }) =>
         runPrompt(pn, 'coding', () => {
             const fileContent = readFileContents([file]);
-            if (!fileContent) return { direct: 'Could not read file: ' + file };
+            if (!fileContent) return { error: 'Could not read file: ' + file };
             const fw = framework || 'auto-detect from the code';
             const focusArea = focus || 'comprehensive (unit + edge cases)';
             return `You are a testing expert. Write complete tests for this code.\n\n${fileContent}\n\nTEST FRAMEWORK: ${fw}\nFOCUS: ${focusArea}\n\nRequirements:\n1. Cover ALL exported functions/classes/methods\n2. Include happy path + edge cases + error scenarios\n3. Use descriptive test names\n4. Include setup/teardown if needed\n5. Mock external dependencies properly\n6. Aim for high coverage\n\nReturn ONLY the complete test file code, ready to save and run.`;
-        })
+        }, [file])
     );
 
     server.registerTool('explain_error', {
@@ -209,10 +217,10 @@ export function register(server, deps) {
         runPrompt(pn, 'coding', () => {
             let sourceCode = code || '';
             if (file) sourceCode = readFileContents([file]) || sourceCode;
-            if (!sourceCode) return { direct: 'No code provided. Use file path or code parameter.' };
+            if (!sourceCode.trim()) return { error: 'No code provided. Use file path or code parameter.' };
             const fromHint = from ? `from ${from} ` : '';
             return `Convert this code ${fromHint}to ${to}. Preserve ALL functionality.\n\nSOURCE CODE:\n${sourceCode}\n\nRequirements:\n1. Maintain the exact same logic and behavior\n2. Use idiomatic patterns for ${to}\n3. Handle framework-specific differences\n4. Add necessary imports/dependencies\n5. Include comments where conversion required significant changes\n\nReturn the complete converted code, ready to use.`;
-        })
+        }, [file])
     );
 
     server.registerTool('security_audit', {
@@ -230,8 +238,8 @@ export function register(server, deps) {
             const lang = language ? ` (${language})` : '';
             const fileContent = readFileContents(files);
             const fullCode = fileContent ? `${fileContent}\n\n${code || ''}` : (code || '');
-            if (!fullCode.trim()) return { direct: 'No code provided. Pass code or files parameter.' };
+            if (!fullCode.trim()) return { error: 'No code provided. Pass code or files parameter.' };
             return `You are a senior security engineer. Perform a thorough security audit of this code${lang}.\n\nCODE:\n${fullCode}\n\nCheck for ALL of the following:\n1. **Injection vulnerabilities** (SQL, XSS, command injection, LDAP, etc.)\n2. **Authentication/Authorization flaws**\n3. **Data exposure** (hardcoded secrets, PII leaks)\n4. **Input validation** (missing sanitization)\n5. **Cryptographic issues** (weak algorithms)\n6. **Configuration problems** (debug mode, CORS)\n7. **Dependency risks**\n\nFor each issue:\n- **Severity**: CRITICAL / HIGH / MEDIUM / LOW\n- **Location**: Line or function\n- **Description**: What the vulnerability is\n- **Fix**: Exact code fix\n\nEnd with a security score (0-100) and summary.`;
-        })
+        }, files)
     );
 }

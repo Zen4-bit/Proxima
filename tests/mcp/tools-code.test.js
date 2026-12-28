@@ -31,6 +31,26 @@ test('verify_code: prompts differently with vs without a code snippet', async ()
     assert.match(h.smartChatCalls[1].msg, /best practices and common patterns/);
 });
 
+test('explain/review/optimize: with no code they return an error and do not ask the AI', async () => {
+    const h = registerModule(register);
+    for (const name of ['explain_code', 'review_code', 'optimize_code']) {
+        const res = await h.tools.get(name).handler({});
+        assert.equal(res.isError, true, name);
+        assert.match(textOf(res), /No code provided/);
+    }
+    assert.equal(h.smartChatCalls.length, 0);
+});
+
+test('code tools refuse to read files when file reading is turned off', async () => {
+    const h = registerModule(register, {
+        deps: { fileReadingBlocked: (files) => (files.filter(Boolean).length ? { content: [{ type: 'text', text: 'Error: off' }], isError: true } : null) },
+    });
+    const res = await h.tools.get('review_code').handler({ files: ['a.js'] });
+    assert.equal(res.isError, true);
+    const ok = await h.tools.get('review_code').handler({ code: 'x = 1' });
+    assert.equal(ok.isError, undefined);
+});
+
 test('fix_error: builds a root-cause / fix / prevention prompt', async () => {
     const h = registerModule(register);
     await h.tools.get('fix_error').handler({ error: 'TypeError: x is not a function', context: 'calling x()' });

@@ -3,6 +3,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -10,6 +13,21 @@ const router = require('../../electron/api/byok/router.cjs');
 const openai = require('../../electron/api/byok/providers/openai.cjs');
 const anthropic = require('../../electron/api/byok/providers/anthropic.cjs');
 const compatible = require('../../electron/api/byok/providers/openai-compatible.cjs');
+
+// The router reads saved settings; point APPDATA/HOME at a temp folder.
+const envVar = process.platform === 'win32' ? 'APPDATA' : 'HOME';
+let savedEnv;
+let tmpHome;
+test.before(() => {
+    savedEnv = process.env[envVar];
+    tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'byok-router-'));
+    process.env[envVar] = tmpHome;
+});
+test.after(() => {
+    if (savedEnv === undefined) delete process.env[envVar];
+    else process.env[envVar] = savedEnv;
+    try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch { }
+});
 
 const originals = new Map();
 function stub(mod, impl) {
@@ -98,5 +116,40 @@ test('callProvider: does NOT retry fallback models if auth fails (401)', async (
         () => router.callProvider('chatgpt', 'sk-key', 'hello', { modelId: 'auto' }),
         /Invalid API key/
     );
-    assert.deepEqual(attemptedModels, ['chatgpt']);
+    assert.deepEqual(attemptedModels, ['gpt-4o-mini']);
+});
+
+test('callProvider: a timeout is not resent on another model', async () => {
+    const attempted = [];
+    stub(openai, async (key, msg, opts) => { attempted.push(opts.modelId); throw new Error('Request timed out'); });
+    await assert.rejects(() => router.callProvider('chatgpt', 'sk-key', 'hello', { modelId: 'auto' }), /timed out/);
+    assert.deepEqual(attempted, ['gpt-4o-mini']);
+});
+
+test('callProvider: an overloaded model gets one short retry, then the next model', async () => {
+    const attempted = [];
+    stub(openai, async (key, msg, opts) => {
+        attempted.push(opts.modelId);
+        if (opts.modelId === 'gpt-4o-mini') { const e = new Error('Overloaded'); e.statusCode = 503; throw e; }
+        return { text: 'ok', toolCalls: null, model: opts.modelId, responseTimeMs: 1 };
+    });
+    const res = await router.callProvider('chatgpt', 'sk-key', 'hello', { modelId: 'auto', engine: 'overload-test' });
+    assert.equal(res.text, 'ok');
+    assert.deepEqual(attempted, ['gpt-4o-mini', 'gpt-4o-mini', 'gpt-4o']);
+});
+
+test('callProvider: a chosen model is never swapped for another one', async () => {
+    const attempted = [];
+    stub(openai, async (key, msg, opts) => { attempted.push(opts.modelId); const e = new Error('model not found'); e.statusCode = 404; throw e; });
+    await assert.rejects(() => router.callProvider('chatgpt', 'sk-key', 'hello', { modelId: 'gpt-4.1' }), /model not found/);
+    assert.deepEqual(attempted, ['gpt-4.1']);
+});
+
+test('callProvider: a cancelled request stops before calling the provider', async () => {
+    let called = false;
+    stub(openai, async () => { called = true; return { text: 'x', toolCalls: null, model: 'm', responseTimeMs: 1 }; });
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(() => router.callProvider('chatgpt', 'sk-key', 'hello', { signal: ac.signal }), /cancelled/);
+    assert.equal(called, false);
 });

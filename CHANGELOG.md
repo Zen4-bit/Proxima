@@ -7,6 +7,49 @@ and this project aims to follow [Semantic Versioning](https://semver.org/spec/v2
 
 > Dates reflect the project's 2026 development cycle. Where the repository did
 > not record an exact release day, the day is omitted.
+
+## [Unreleased]
+
+## [6.0.0] - 2026-12-28
+
+Proxima Agent is rebuilt as an MCP server: ChatGPT, Claude, Gemini or any other MCP client connects to it through a personal link and works on your computer, while you control every action from the Proxima app. Proxima now also ships installers for macOS and Linux.
+
+### Added
+- **Proxima Agent link:** turn on **Agent link** in Settings → Proxima Agent and add the link to ChatGPT, Claude, Gemini or any other MCP client as a custom connector. The link works on any network: it uses a free Cloudflare Quick Tunnel, with localhost.run and a direct router link (UPnP) as fallbacks, and the app tells you when the link changes.
+- **99 agent tools** for files and code, Git, the terminal, Python, a dedicated Chrome window, desktop apps, reading the screen, internet requests, memory, and asking the other AIs connected in Proxima.
+- **Permission control:** the tools are grouped into 13 categories, each set to **Always allow** (the default), **Ask** or **Block**. Risky actions (deleting files, installing or removing software, stopping programs, changing system settings, rewriting Git history, deleting database data, payments, hidden or encoded commands) always ask first unless you allow that kind of action. Deleted files go to the Recycle Bin by default.
+- **Browser:** the agent's Chrome closes plain alerts and reports them, waits for an answer to confirm, prompt and "Leave this page?" dialogs (`browser_dialog`), uploads files, also into fields hidden behind an Upload button (`browser_upload`), and waits until each page has loaded instead of pausing for a fixed time.
+- **macOS and Linux installers:** each release now has a `.dmg` for Intel and Apple Silicon Macs and an `.AppImage` and `.deb` for Linux next to the Windows `.exe`, plus the files the in-app updater reads.
+- **Offline install (optional):** `scripts/prepare-offline-python.mjs` puts a standalone Python and every agent package into the installer, so the first start needs neither a system Python nor internet.
+- **Shortcut to hide and show Proxima:** pick your own shortcut in Settings → General, up to 3 keys (such as `Ctrl + Shift + K`) or an F-key on its own. Pressing it anywhere hides Proxima completely, and pressing it again brings it back; Proxima keeps working while hidden. Shortcuts that apps rely on (copy, paste, save, switching windows) or that type a character on your keyboard are not accepted, and the app says so when another app already uses your shortcut.
+
+### Changed
+- **Window tools:** `show_window` and `toggle_window` also bring back a minimized window, and on macOS hiding Proxima gives the keyboard back to the app you used before.
+- **Secrets stay on your PC:** API keys, passwords, tokens and private keys in files attached to an AI request are hidden before the file is sent.
+- **AI sites keep their permissions without popups** (microphone for voice chats, notifications, copy buttons, full screen). Other pages opened inside the app only get harmless permissions.
+- **Browser identity:** the AI sites see a browser for the system you actually use (Windows, macOS or Linux), and the Firefox version used for Claude follows the current Firefox release (#71).
+- **Python SDK** is now a package: `pip install "git+https://github.com/Zen4-bit/Proxima.git#subdirectory=sdk/python"`.
+- **Uninstall:** removing all data also removes the agent's data in `~/.proxima-agent`, and uses your own user folders even for an all-users install. `scripts/uninstall.sh` does the same on macOS and Linux. Files in your `~/Proxima` workspace are never deleted.
+- **`npm start`** downloads missing Electron files by itself when an earlier install stopped halfway.
+
+### Removed
+- The previous built-in agent loop (with sub-agents) and its web console on `localhost:8500`. The AI app you connect now plans and calls the tools, and the Proxima Agent settings in the app replace the console.
+- The BYOK local brain (context compaction, fact recall and prompt-injection screening). BYOK requests now go to the provider as your client sends them.
+- The conversation vault (`vault.db`).
+
+### Fixed
+- The address bar shows the page of the provider you switch to (#88).
+- Perplexity sign-in is detected reliably.
+- CLI: `--model` after a provider picks that provider's model, also in API-key mode.
+- A message is never sent twice: only a page that reloaded or crashed before the message went out is retried.
+- An answer that stops before it is complete is reported as an error instead of being returned as a result.
+- Agent file edits keep the file's encoding, byte order mark and line endings.
+- `edit_and_test` tests the code you just edited (old cached Python bytecode is removed first).
+- Windows: adding the `proxima` command keeps entries like `%USERPROFILE%` in your PATH as they were.
+
+### Security
+- Updated the MCP SDK to 1.32.3, ws to 8.23.4, zod to 4.6.7 and electron-updater to 6.8.12, together with the packages they use (Express, Hono, cross-spawn and others), which fixes the known vulnerabilities in them.
+
 ## [5.5.0] - 2026-10
 
 ### Added
@@ -111,6 +154,7 @@ A major release that expands Proxima from a browser-session gateway into a full 
 
 ---
 
+[6.0.0]: https://github.com/Zen4-bit/Proxima/releases/tag/v6.0.0
 [5.5.0]: https://github.com/Zen4-bit/Proxima/releases/tag/v5.5.0
 [5.0.0]: https://github.com/Zen4-bit/Proxima/releases/tag/v5.0.0
 [4.1.0]: https://github.com/Zen4-bit/Proxima/releases/tag/v4.1.0

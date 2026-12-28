@@ -13,7 +13,9 @@ export function createPromptRunner({ resolveProvider, smartChat, toolResponse, t
 
             const built = build(provider);
 
-
+            if (built && typeof built === 'object' && typeof built.error === 'string') {
+                return toolError(new Error(built.error));
+            }
             if (built && typeof built === 'object' && typeof built.direct === 'string') {
                 return toolResponse(built.direct);
             }

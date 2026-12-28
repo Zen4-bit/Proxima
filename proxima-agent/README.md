@@ -1,155 +1,88 @@
-# Proxima Agent: Coding & Codebase Manipulation Tools
+# Proxima Agent
 
-Proxima Agent is powered by a dynamic execution loop. Instead of just writing text, the agent executes Python scripts natively on the host system to interact with your codebase. 
+Proxima Agent is an MCP server that lets web AI apps (ChatGPT, Claude, Gemini, Perplexity) work on the user's own computer. The Proxima desktop app starts it, shows the user a personal HTTPS link, asks for permission before actions, and stops it again.
 
-All core tools are exposed in the convenience package `proxima_agent.tools.code_env`. This guide documents the specific APIs available to the agent for managing, editing, searching, and validating files on the user's host PC.
-
----
-
-## 1. Core Concept: Sandbox Execution
-
-The agent is provided with a single tool: `execute(code: str)`.
-Within this Python execution environment, the agent has full access to the file system, network, shell, and desktop display. It uses these APIs to perform complex software engineering operations.
+The AI app is the brain: it plans, decides and calls tools. This package provides the tools, the permission checks, and the link.
 
 ---
 
-## 2. Existing Capabilities: Audit Summary
+## 1. How it fits together
 
-The agent's built-in toolset includes:
-- **Discovery-First Registry**: Dynamic API discovery using `list_tools()` and `describe_tool()`.
-- **Git Primitives**: Highly secure shell-gated helpers (`git_status()`, `git_diff()`, `git_commit()`, `git_branch()`, `git_stash()`, `git_blame()`).
-- **File Primitives**: Read, write, insert, delete, and copy/move helpers alongside whitespace/unicode-tolerant fuzzy line edit matching (`edit_file()`, `patch_file()`).
-- **Telemetry & Diagnostics**: `env_state()` (process/window tracking), `recorder` (tool call log playback), and `analytics` (failure metrics).
+```
+AI app (cloud) ──HTTPS──► tunnel ──► http://127.0.0.1:<port>/mcp/<secret>
+                                │
+                    proxima_agent.mcp_server  (Streamable HTTP, JSON replies)
+                       │            │               │
+                  tool groups   permission      link manager
+                  (tools/*)      policy         (tunnel, fallbacks)
+                       │            │
+                 proxima_agent.tools   ◄── stdin/stdout JSON lines ──► Proxima app
+                 (files, code, shell,      (approvals, activity, policy,
+                  browser, desktop, OCR)    regenerate / delete, ask_ai)
+```
 
----
+* **`mcp_server/serve.py`** runs the server. Only `/mcp/<secret>` reaches the MCP endpoint; every other path is a plain 404.
+* **`mcp_server/link/`** keeps the link working. It tries, in order: a Cloudflare Quick Tunnel (`cloudflared`, found on the PC or downloaded once from Cloudflare's GitHub releases and checked against the release SHA-256), localhost.run over the system's SSH, and a direct link (router port by UPnP / NAT-PMP plus a Let's Encrypt certificate for the public IP). The first one that works is used; if it drops, the chain starts again and the app is told about the new link. Tunnel programs end with the agent (a Windows job object; on macOS / Linux a leftover is stopped on the next start). No Proxima-run server is involved.
+* **`mcp_server/control.py`** is the channel to the Proxima app over stdin/stdout.
+* **`mcp_server/runtime.py`** wraps every tool: permission check, activity events, automatic retry for read-only tools, output limits, and error hints from earlier fixes.
+* **`mcp_server/policy.py`** holds the per-category choice (Ask / Always allow / Block) and detects risky actions in commands, Python code and UI clicks.
 
-## 3. Next-Generation Architecture: The 10 Pillars of a Claude Code-Grade Agent
+## 2. Tool groups
 
-To transition from a helper script runner to a repository-level autonomous engineer, development must focus on **Repository Intelligence & Agent Reasoning Infrastructure**. Below are the 10 pillars that define this roadmap:
+| Category | Tools |
+|---|---|
+| Read files & folders | `read_file` (images come back as images), `read_files`, `list_folder`, `file_info`, `search_in_files`, `find_files` |
+| Create & edit files | `write_file`, `edit_file`, `multi_edit`, `insert_lines`, `delete_lines`, `append_to_file`, `create_folder`, `copy_path`, `move_path`, `delete_path` (Recycle Bin by default), `find_replace`, `rename_symbol` |
+| Code analysis | `project_overview`, `code_index_health`, `find_definition`, `find_references`, `find_callers`, `find_implementations`, `change_impact`, `code_context`, `list_symbols`, `list_imports`, `check_code`, `compare_files` |
+| Git | `git_status`, `git_diff`, `git_log`, `git_show`, `git_blame`, `git_commit`, `git_branch`, `git_stash` |
+| Terminal commands | `run_command`, `start_process`, `process_output`, `stop_process`, `list_processes`, `edit_and_test` |
+| Run Python code | `run_python` (persistent session, all helpers preloaded), `reset_python` |
+| Browser control | `browser_open`, `browser_state`, `browser_click`, `browser_type`, `browser_press`, `browser_scroll`, `browser_select`, `browser_checkbox`, `browser_read`, `browser_screenshot`, `browser_tabs`, `browser_navigate`, `browser_wait`, `browser_run_js`, `browser_dialog`, `browser_upload`, `browser_drag` |
+| Desktop apps, mouse & keyboard | `list_windows`, `desktop_connect`, `desktop_start_app`, `desktop_controls`, `desktop_click`, `desktop_type`, `desktop_read`, `desktop_select`, `desktop_checkbox`, `desktop_menu`, `desktop_keys`, `desktop_focus`, `mouse_click`, `keyboard_type`, `click_text_on_screen` |
+| Screenshots & reading the screen | `screenshot`, `read_screen_text`, `read_image_text`, `find_text_on_screen` |
+| Internet requests & downloads | `http_request` (local dev servers with `allow_local`), `download_file` |
+| Agent memory | `remember`, `recall`, `list_memories`, `forget`, `save_skill`, `skill_result`, `save_lesson` |
+| Ask other AI models | `list_ai_models`, `ask_ai` (through the Proxima app) |
+| System info & checks | `set_working_folder`, `computer_info`, `current_state`, `verify`, `tool_help`, `tool_failure_report` |
 
-### 1. Repository Indexing (Active Startup Maps)
-* **Goal**: Replace simple `grep` cycles with an instantly available codebase mental map.
-* **Blueprint**: On startup, run a background thread to generate and cache:
-  * **ProjectMap**: File tree, types, and directories.
-  * **SymbolMap**: Location of all classes, functions, and variables.
-  * **ImportGraph**: Directional import declarations showing file relationships.
-  * **TestGraph**: Mapping of files to their respective unit tests.
-* **ROI**: Speeds up codebase navigation by $10\times$ on large repositories.
+The server also sends usage instructions when the AI app connects, and offers workflow prompts (`fix_bug`, `refactor`, `research_web`, `automate_app`).
 
-### 2. Semantic Navigation (Tree-sitter & LSP)
-* **Goal**: Provide compiler-grade codebase understanding instead of simple regex pattern matching.
-* **Blueprint**: Integrate Tree-sitter parsers or communicate with active Language Server Protocol (LSP) servers (such as `pyright`, `tsserver`, or `gopls`) to support:
-  * `find_definition(symbol)`
-  * `find_references(symbol)`
-  * `find_implementations(interface)`
-  * `rename_symbol(symbol, new_name)` (global, multi-file renaming)
+`proxima-agent tools` prints the current list.
 
-### 3. Dependency Graphs & Impact Analysis
-* **Goal**: Give the agent visibility into how local changes ripple across the repository.
-* **Blueprint**: Implement `get_impacted_files(path)` and `get_impacted_tests(path)` using the ImportGraph. If the agent edits `auth/user.py`, the system flags affected modules (e.g. login flow, API controller, and associated tests) to prevent silent breakages.
+## 3. Permissions
 
-### 4. Project Intelligence (`analyze_project()`)
-* **Goal**: Eliminate blind manual discovery of language runtime environments.
-* **Blueprint**: Implement an auto-detection tool that parses configuration files (e.g. `package.json`, `cargo.toml`, `pyproject.toml`, `tsconfig.json`) on startup and outputs:
-  ```json
-  {
-    "language": "typescript",
-    "framework": "nextjs",
-    "build": "pnpm",
-    "tests": "vitest",
-    "entrypoints": ["src/app/page.tsx", "src/server/index.ts"]
-  }
-  ```
-  This immediately informs the agent of the target compilation, package management, and test workflows.
+Each category is **Always allow** (default), **Ask** or **Block**. Risky actions ask first in every category unless that kind of action is allowed too. When a call needs approval, the Proxima app shows *Allow once*, *Deny* or *Always allow*.
 
-### 5. Incremental Context Compression
-* **Goal**: Prevent token overflow and reduce context bloat during codebase operations.
-* **Blueprint**: Rather than reading hundreds of raw files, maintain hierarchical, LLM-generated vector summaries:
-  * **File Summaries**: High-level descriptions of exports and functionality.
-  * **Module Summaries**: Descriptions of directory responsibilities (e.g. "auth handles JWT verification and talks to db").
-  * **Architecture Summaries**: Core interactions.
-  The agent reasons over compressed summaries first and pulls raw files only when it needs to write changes.
+Risky actions ask even in an always-allowed category, unless the user has allowed that kind of action:
+deleting files, changing system settings, formatting disks, shutting down, stopping programs, installing or removing software, rewriting Git history, deleting database data, payments, and hidden or encoded commands. Python code is scanned both as code and for the shell commands inside its strings.
 
-### 6. Change Impact Engine
-* **Goal**: Enable safer refactoring of core codebase objects.
-* **Blueprint**: Implement an impact estimator that warns the agent before executing edits:
-  * Example: Renaming `UserService` reports: `"This will impact 22 references across 5 files, 7 test suites, and 3 imports. Proceed?"`
-  * Automatically coordinates multi-file updates to maintain compilation states.
+## 4. Python helpers inside `run_python`
 
-### 7. Coding Verification Engine
-* **Goal**: Replace fragile verification heuristics with strict validation pipelines.
-* **Blueprint**: Enforce a transactional pipeline for every code modification:
-  $$\text{Read} \to \text{Edit} \to \text{Validate (Syntax/Lint)} \to \text{Run Tests} \to \text{Build} \to \text{Done}$$
-  The agent is blocked from completing a task if any validation step fails.
+`run_python` runs in a persistent worker with everything from `proxima_agent.tools.code_env` already imported: file helpers (`read_file`, `write_file`, `edit_file`, `grep`, `find_files`, `dir_tree`), `lint` / `syntax_check`, `git_*`, `run_shell` / `powershell`, `http_get` / `http_post` / `download`, `screenshot`, `workspace()`, `verify()`, `computer`, and `list_tools()` / `describe_tool()` for discovery. The browser is `ChromeBrowser` from `proxima_agent.tools.browser_cdp`, desktop apps are `Desktop()` from `proxima_agent.tools.desktop`. The last screenshot saved during a run is returned as an image.
 
-### 8. Long-Running Task Memory
-* **Goal**: Maintain planning stability across complex, multi-turn coding sessions.
-* **Blueprint**: Persist a structured state file (e.g., `task_memory.json`) tracking:
-  * **Task Goal**: The ultimate target.
-  * **Current Plan**: The step-by-step breakdown.
-  * **Files Edited**: History of touched resources.
-  * **Tests Run & Results**: Active test status.
-  * **Known Issues**: Ongoing debug logs.
-  This prevents the agent from losing context, repeating failed paths, or getting stuck in loops.
+## 5. Running it yourself
 
-### 9. Architecture-Aware Planning
-* **Goal**: Guide the agent to think at a system level rather than editing file-by-file.
-* **Blueprint**: Enforce multi-tier planning prompts that force the agent to categorize changes into logical layers:
-  `[Backend Config] -> [Database Migration] -> [API Handler] -> [UI Component] -> [Unit Tests] -> [Docs]`
-  Ensures clean code separation and consistent design patterns.
+```bash
+cd proxima-agent
+python -m venv .venv
+.venv\Scripts\activate          # Windows
+# source .venv/bin/activate     # macOS / Linux
+pip install -e .
 
-### 10. Autonomous Repair Loop
-* **Goal**: Self-correct compiler, test, and lint failures without user intervention.
-* **Blueprint**: Integrate compiler outputs and test failures directly back into the execution loop:
-  1. Make edit.
-  2. Run `lint`/`test` command.
-  3. On fail: Capture stderr output $\to$ feed traceback back to agent $\to$ request correction.
-  4. Repeat until clean verification.
+proxima-agent tools                        # list tools
+proxima-agent serve --local --allow-all    # http://127.0.0.1:8765/mcp/<secret>, for MCP Inspector or local clients
+```
 
----
+`--local` serves plain HTTP on 127.0.0.1 only, with no public link. Without the Proxima app, every approval is denied unless you pass `--allow-all`. `--staging` uses the certificate authority's test service.
 
-## 4. Reference APIs
+Requires Python 3.11+.
 
-### File Operations (`file_ops`)
-- `read_file(path, start=None, end=None, raw=False)`: Read file with/without line-number prefixes.
-- `read_file_raw(path)`: Read raw text.
-- `write_file(path, content)`: Write/overwrite.
-- `edit_file(path, old, new, count=1)`: Search and replace with whitespace-tolerant regex fallback.
-- `insert_lines(path, line_num, content)`: Insert lines.
-- `delete_lines(path, start, end)`: Delete lines.
-- `patch_file(path, edits: list[dict])`: Sequential multi-chunk text edit.
-- `copy_file(src, dst)`: Copy files/folders.
-- `move_file(src, dst)`: Move/rename files/folders.
+## 6. Data
 
-### Search Operations (`search_ops`)
-- `grep(query, path=".", regex=False, include=None)`: Recursive regex grep.
-- `find_replace(query, replacement, path=".", dry_run=True)`: Multi-file find & replace (dry run by default).
-- `find_files(pattern, path=".")`: Glob search.
-- `tree(path=".", depth=3)`: Folder tree layout.
+Everything stays in `~/.proxima-agent`: `remote/` (link secret, last link, tunnel settings, direct-link certificate and account key), `bin/` (downloaded `cloudflared`), `insights.db`, `memory.db`, `skills.db`, `learned_fixes.json`, `strategies.json`, the code index in `code-index/`, background process logs in `processes/`, and the browser profile. Screenshots go to `~/Proxima/screenshots`.
 
-### Code Intelligence (`code_intel`)
-- `syntax_check(path)`: Validate Python files before run.
-- `lint(path)`: Run linters (pyflakes, pylint, node, eslint, tsc, json, html, css validation).
-- `validate_project(path)`: Project-wide syntax and linting checks.
-- `find_functions(path)`: Extract classes and functions.
-- `get_imports(path)`: List imported modules.
-- `diff_files(file1, file2)`: Unified diff.
+## 7. Tests
 
----
-
-## 5. Web Console & CLI Usage
-
-### Web Console (`proxima-agent web`)
-Proxima Agent includes an interactive local web interface powered by FastAPI on port `8500`:
-- **Launch Command**: `proxima-agent web` (also launched automatically from the Proxima desktop app's Agent tab).
-- **Features**: Interactive execution console with real-time WebSocket output streaming, dynamic model selection modal querying live discovered models from the gateway, and reasoning depth dropdowns (`default`, `low`, `medium`, `high`).
-- **Gateway Discovery**: Automatically discovers the local Proxima REST port from `rest-port.json` in user data, or respects `PROXIMA_GATEWAY_PORT` / `PROXIMA_REST_PORT` environment variables.
-
-### Command-Line Interface (`proxima-agent`)
-
-| Command | Options | Description |
-|---|---|---|
-| `proxima-agent run "<prompt>"` | `--model`, `--thinking {default,low,medium,high}`, `--permission {auto,suggest,smart}` | Execute a goal-oriented engineering task with the autonomous loop |
-| `proxima-agent models` | `--refresh` | Inspect available models discovered across active providers and BYOK configurations |
-| `proxima-agent web` | `--host`, `--port` (default: 8500) | Start the local FastAPI Agent Web Console |
-| `proxima-agent test` | None | Run built-in agent diagnostic self-checks |
+```bash
+python -m unittest discover -s tests -p "test_*.py"
+```

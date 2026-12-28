@@ -8,19 +8,20 @@ import { z } from 'zod';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { createRequire } from 'module';
 
 import { IPCClient, AIProvider } from './ipc-bridge.js';
 import {
     getEnabledProviders, isProviderEnabled, buildMessageWithFiles,
-    readFileContents, toolResponse, toolError, checkDisabled, getAgentHubPort, getAgentHubToken,
-    getByokStorePath, getAvailableModelsList,
+    readFileContents, toolResponse, toolError, checkDisabled, getAgentHubPort, getAgentHubPortInfo,
+    getAgentHubToken, getByokStorePath, getAvailableModelsList, fileReadingBlocked, nonTextFilesError,
 } from './helpers.js';
 import { createSmartChat } from './pipeline.js';
 
 import { SmartRouter as AgenticRouter } from '../agentic/smart-router.js';
 import { WorkflowEngine } from '../agentic/workflow-engine.js';
 import { RunLoop } from '../agentic/run-loop.js';
-import { EnhancedMemory } from '../agentic/enhanced-memory.js';
+import { EnhancedMemory, removeLegacyMemoryFile } from '../agentic/enhanced-memory.js';
 
 import { AgenticExecutor } from '../agentic/executor.js';
 import { TracingManager } from '../agentic/tracing.js';
@@ -46,10 +47,12 @@ import { register as registerWorkflowTools } from './tools-workflow.js';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const IPC_PORT = parseInt(process.env.AGENT_HUB_PORT, 10) || getAgentHubPort() || 19222;
+const PINNED_PORT = parseInt(process.env.AGENT_HUB_PORT, 10) || null;
+const IPC_PORT = PINNED_PORT || getAgentHubPort() || 19222;
 
-
-const ipcClient = new IPCClient(IPC_PORT, () => getAgentHubToken());
+const ipcClient = new IPCClient(IPC_PORT, () => getAgentHubToken(), {
+    portSource: PINNED_PORT ? null : getAgentHubPortInfo,
+});
 const isEnabled = (name) => isProviderEnabled(name, path.resolve(__dirname, '..'));
 const getEnabled = () => getEnabledProviders(path.resolve(__dirname, '..'));
 
@@ -91,8 +94,10 @@ function getOrCreateProvider(name) {
 }
 
 const smartRouterV2 = new AgenticRouter();
-const workflowEngine = new WorkflowEngine({ smartRouter: smartRouterV2 });
+// smartChat already records each call on the router; avoid counting it twice.
+const workflowEngine = new WorkflowEngine({ smartRouter: smartRouterV2, recordMetrics: false });
 const runLoop = new RunLoop({ smartRouter: smartRouterV2 });
+removeLegacyMemoryFile();
 const enhancedMemory = new EnhancedMemory();
 console.error('[Agentic v6.0] Core loaded: Router, Workflow, RunLoop, Memory');
 
@@ -205,10 +210,12 @@ async function chatWithProvider(providerName, message) {
     return await smartChat(message, p, {});
 }
 
+const PROXIMA_VERSION = (() => { try { return createRequire(import.meta.url)('../../package.json').version; } catch { return '0.0.0'; } })();
+
 const server = new McpServer({
     name: 'agent-hub',
-    version: '5.5.0',
-    description: 'Proxima MCP Server v5.5 — Modular Architecture',
+    version: PROXIMA_VERSION,
+    description: `Proxima MCP Server v${PROXIMA_VERSION} — Modular Architecture`,
 });
 
 const deps = {
@@ -216,6 +223,7 @@ const deps = {
     z, ipcClient,
     // Helpers
     toolResponse, toolError, checkDisabled: (name) => checkDisabled(name, path.resolve(__dirname, '..')),
+    fileReadingBlocked, nonTextFilesError,
     getEnabledProviders: getEnabled,
     getAvailableModelsList,
     buildMessageWithFiles, readFileContents,
@@ -256,7 +264,7 @@ server.resource(
                 mimeType: 'application/json',
                 text: JSON.stringify({
                     server: 'Proxima MCP Server',
-                    version: '5.5.0',
+                    version: PROXIMA_VERSION,
                     architecture: 'modular',
                     modules: ['ipc-bridge', 'helpers', 'pipeline', 'tools-chat', 'tools-code', 'tools-search', 'tools-content', 'tools-utility', 'tools-workflow'],
                     enabledProviders: Array.from(enabled),
@@ -307,7 +315,7 @@ try {
 } catch (e) { /* ignore */ }
 
 async function main() {
-    console.error('[MCP] Proxima MCP Server v5.5.0 (Modular) starting...');
+    console.error(`[MCP] Proxima MCP Server v${PROXIMA_VERSION} (Modular) starting...`);
     console.error('[MCP] Connecting to Agent Hub on port', IPC_PORT);
 
     try {

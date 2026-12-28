@@ -18,6 +18,17 @@ export function register(server, deps) {
         return await smartChat(message, provider, {});
     }
 
+    const normalize = (name) => (typeof name === 'string' && name.trim() ? name.toLowerCase().trim() : undefined);
+
+    async function apiModeOn() {
+        try {
+            const status = await ipcClient.send('getByokStatus');
+            return !!(status && status.enabled);
+        } catch {
+            return false;
+        }
+    }
+
     server.registerTool('run_workflow', {
         title: 'Run Workflow (sequential)',
         description: 'Run an ordered multi-step pipeline where each step\'s output feeds the next, auto-routing each step to a provider. Use for fixed sequential pipelines; use run_loop to iterate one task to convergence, crew for role-based agents.',
@@ -34,7 +45,9 @@ export function register(server, deps) {
         try {
             const enabled = getEnabledProviders();
             const result = await workflowEngine.execute({
-                name: name || 'MCP Workflow', steps, input: input || '',
+                name: name || 'MCP Workflow',
+                steps: steps.map((s) => ({ ...s, provider: normalize(s.provider) })),
+                input: input || '',
                 chatFn: agenticChatFn, enabledProviders: enabled,
             });
             return toolResponse({
@@ -44,7 +57,9 @@ export function register(server, deps) {
                     step: s.step, task: s.task?.substring(0, 80),
                     provider: s.provider, autoRouted: s.autoRouted || false,
                     elapsedSec: s.elapsedSec, error: s.error || null,
-                    responsePreview: s.response?.substring(0, 200) + '...',
+                    responsePreview: s.response
+                        ? s.response.substring(0, 200) + (s.response.length > 200 ? '...' : '')
+                        : null,
                 })),
             });
         } catch (err) { return toolError(err); }
@@ -64,7 +79,7 @@ export function register(server, deps) {
         try {
             const enabled = getEnabledProviders();
             const result = await runLoop.execute({
-                task, provider, reviewProvider, maxTurns: maxTurns || 3,
+                task, provider: normalize(provider), reviewProvider: normalize(reviewProvider), maxTurns: maxTurns || 3,
                 chatFn: agenticChatFn, enabledProviders: enabled,
             });
             return toolResponse({
@@ -146,14 +161,18 @@ export function register(server, deps) {
     }, async () => {
         try {
             const report = tokenTracker.getReport();
+            const apiMode = await apiModeOn();
             const providerLines = Object.entries(report.providers)
                 .map(([k, v]) => `  ${k}: ${v.requests} requests, ${v.promptTokens + v.completionTokens} tokens`)
                 .join('\n');
+            const moneyLines = apiMode
+                ? [`Estimated API Cost: ${report.totalCostSaved} (${report.totalCostSavedINR})`,
+                   'API mode is on: these requests are billed to your own API keys.']
+                : [`Money Saved: ${report.totalCostSaved} (${report.totalCostSavedINR})`, report.message];
             const lines = [
                 'Proxima Cost Report', '====================',
                 `Total Requests: ${report.totalRequests}`, `Total Tokens: ${report.totalTokens}`,
-                `Money Saved: ${report.totalCostSaved} (${report.totalCostSavedINR})`,
-                report.message, '', 'Per Provider:', providerLines || '  No data yet',
+                ...moneyLines, '', 'Per Provider:', providerLines || '  No data yet',
             ];
             return toolResponse(lines.join('\n'));
         } catch (err) { return toolError(err); }
@@ -256,7 +275,7 @@ export function register(server, deps) {
             lines.push('', '## Tracing', '', tracingManager.getStatusReport(),
                 '', '## Lifecycle', '', lifecycle.getStatusReport(),
                 '', '## Recent Memory', '', recentMemory || '- No interactions yet',
-                '', `**Session Savings:** ${costReport.totalCostSaved}`);
+                '', isApiMode ? `**Estimated API cost this session:** ${costReport.totalCostSaved}` : `**Session Savings:** ${costReport.totalCostSaved}`);
             return toolResponse(lines.join('\n'));
         } catch (err) { return toolError(err); }
     });

@@ -2,8 +2,12 @@
 Desktop automation via pywinauto with UIA backend.
 """
 
-import time
+import os
 import re
+import subprocess
+import time
+
+from ._keys import parse_keys, to_pywinauto
 
 
 def _escape_type_keys(text: str) -> str:
@@ -21,6 +25,60 @@ def _escape_type_keys(text: str) -> str:
         else:
             out.append(ch)
     return "".join(out)
+
+
+# {ENTER}, {TAB 3}, {VK_LWIN down}, {+} ...
+_PW_TOKEN = re.compile(r"\{(?:[A-Za-z_]\w*(?:\s+(?:\d+|down|up))?|[^\w\s])\}")
+_PW_PURE = re.compile(r"(?:[\^%+]*(?:\{(?:[A-Za-z_]\w*(?:\s+(?:\d+|down|up))?|[^\w\s])\}|[^\s{}()\^%+~]))+")
+
+
+def _pywinauto_keys(text: str) -> str:
+    """pywinauto keys for `text`: key syntax passes through, plain text is escaped around {KEY}s."""
+    if text and text[0] in "^%+{" and _PW_PURE.fullmatch(text):
+        return text
+    out, pos = [], 0
+    for m in _PW_TOKEN.finditer(text):
+        out.append(_escape_type_keys(text[pos:m.start()]))
+        out.append(m.group(0))
+        pos = m.end()
+    out.append(_escape_type_keys(text[pos:]))
+    return "".join(out)
+
+
+def _detail(e: Exception) -> str:
+    text = str(e).strip()
+    return text or type(e).__name__
+
+
+def _foreground_handle() -> int:
+    try:
+        import ctypes
+        return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def _start_menu_app_id(name: str):
+    """AppID of a Start-menu app (Store apps such as Calculator or Settings) by its name."""
+    query = re.sub(r"\.exe$", "", (name or "").strip(), flags=re.I)
+    if not query or len(query) > 120 or any(c in query for c in "\r\n\0"):
+        return None
+    # The name is passed as an env var, never as script text, so it cannot inject PowerShell.
+    script = (
+        "$n = $env:PROXIMA_APP_NAME; $apps = Get-StartApps; "
+        "$a = $apps | Where-Object { $_.Name -eq $n } | Select-Object -First 1; "
+        "if (-not $a) { $a = $apps | Where-Object { $_.Name.ToLower().Contains($n.ToLower()) } | Select-Object -First 1 }; "
+        "if ($a) { $a.AppID }"
+    )
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                           capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=25,
+                           stdin=subprocess.DEVNULL, env={**os.environ, "PROXIMA_APP_NAME": query},
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except Exception:
+        return None
+    lines = (r.stdout or "").strip().splitlines()
+    return lines[0].strip() if lines else None
 
 
 def _set_clipboard(text: str) -> bool:
@@ -97,14 +155,19 @@ class WindowsDesktop:
                 self._app = self._Application(backend="uia").connect(process=pid)
                 self._win = self._app.top_window()
             elif title:
-                self._app = self._Application(backend="uia").connect(
-                    title_re=f".*{re.escape(title)}.*", timeout=5
-                )
-                self._win = self._app.top_window()
+                hwnd = self._window_by_title(title)
+                if not hwnd:
+                    raise LookupError(f"No open window has '{title}' in its title.")
+                self._app = self._Application(backend="uia").connect(handle=hwnd)
+                self._win = self._app.window(handle=hwnd)
             elif path:
-                self._app = self._Application(backend="uia").start(path)
-                time.sleep(2)
-                self._win = self._app.top_window()
+                hwnd = self._launch(path)
+                self._app = self._Application(backend="uia").connect(handle=hwnd)
+                self._win = self._app.window(handle=hwnd)
+                try:
+                    self._win.wait("ready", timeout=5)  # a new window may not take input yet
+                except Exception:
+                    pass
             else:
                 raise ValueError("Provide title, pid, path, or handle")
 
@@ -116,9 +179,65 @@ class WindowsDesktop:
             self._app = None
             self._win = None
             raise RuntimeError(
-                f"connect failed: {e}\n"
+                f"connect failed: {_detail(e)}\n"
                 f"Use d.windows() to see available windows."
-            )
+            ) from e
+
+    def _window_by_title(self, title: str, timeout: float = 5.0):
+        """Handle of a visible window whose title contains `title` (any case), frontmost first."""
+        from pywinauto import findwindows
+        pattern = f"(?i).*{re.escape(title)}.*"
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                found = findwindows.find_elements(title_re=pattern, backend="uia",
+                                                  top_level_only=True, visible_only=True)
+            except Exception:
+                found = []
+            if found:
+                front = _foreground_handle()
+                return next((f.handle for f in found if f.handle == front), found[0].handle)
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.3)
+
+    def _top_windows(self) -> list:
+        from pywinauto import findwindows
+        try:
+            return [f.handle for f in findwindows.find_elements(backend="uia", top_level_only=True, visible_only=True)
+                    if (f.name or "").strip()]
+        except Exception:
+            return []
+
+    def _launch(self, program: str, timeout: float = 20.0) -> int:
+        """Starts an exe, Start-menu app or URI; returns its window (Store apps: any new window)."""
+        before = set(self._top_windows())
+        started = None
+        try:
+            started = self._Application(backend="uia").start(program, wait_for_idle=False)
+        except Exception as first:
+            try:
+                os.startfile(program)
+            except OSError:
+                app_id = _start_menu_app_id(program)
+                if not app_id:
+                    raise RuntimeError(f"Could not start '{program}': {_detail(first)}") from first
+                subprocess.Popen(["explorer.exe", f"shell:AppsFolder\\{app_id}"])
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            time.sleep(0.4)
+            if started is not None:
+                try:
+                    wins = [w for w in started.windows() if w.is_visible() and w.window_text()]
+                    if wins:
+                        return wins[0].handle
+                except Exception:
+                    pass
+            new = [h for h in self._top_windows() if h not in before]
+            if new:
+                front = _foreground_handle()
+                return front if front in new else new[0]
+        raise RuntimeError(f"'{program}' was started but no window appeared within {int(timeout)}s.")
 
     def is_connected(self) -> bool:
         return self._win is not None
@@ -219,58 +338,49 @@ class WindowsDesktop:
 
             self._collect_elements(child, result, depth, current_depth + 1)
 
-    def _find(self, query: str, control_type: str = None, timeout: float = 5.0):
+    def _find(self, query: str, control_type: str = None, timeout: float = 5.0, any_type: bool = False):
+        """Finds a control by exact name, automation id, then partial name, within `timeout`."""
         self._ensure_connected()
-
-        # Strategy 1: Exact title match
-        try:
-            kwargs = {"title": query, "enabled_only": True}
-            if control_type:
-                kwargs["control_type"] = control_type
-            el = self._win.child_window(**kwargs)
-            el.wait("exists visible", timeout=timeout)
-            return el
-        except Exception:
-            pass
-
-        # Strategy 2: automation_id match
-        try:
-            kwargs = {"auto_id": query, "enabled_only": True}
-            if control_type:
-                kwargs["control_type"] = control_type
-            el = self._win.child_window(**kwargs)
-            el.wait("exists visible", timeout=timeout)
-            return el
-        except Exception:
-            pass
-
-        # Strategy 3: Partial title match (regex)
-        try:
-            kwargs = {"title_re": f".*{re.escape(query)}.*", "enabled_only": True}
-            if control_type:
-                kwargs["control_type"] = control_type
-            el = self._win.child_window(**kwargs)
-            el.wait("exists visible", timeout=timeout)
-            return el
-        except Exception:
-            pass
-
-        # Strategy 4: Best match from all descendants
-        try:
-            query_lower = query.lower()
-            descendants = self._win.descendants()
-            for desc in descendants:
+        types = [control_type] if control_type else [None]
+        if control_type and any_type:
+            types.append(None)
+        specs = []
+        for ct in types:
+            for crit in ({"title": query}, {"auto_id": query}, {"title_re": f"(?i).*{re.escape(query)}.*"}):
+                kw = dict(crit, enabled_only=True, found_index=0)
+                if ct:
+                    kw["control_type"] = ct
+                specs.append(kw)
+        deadline = time.monotonic() + max(0.0, float(timeout or 0))
+        while True:
+            for kw in specs:
                 try:
-                    name = (desc.element_info.name or "").lower()
-                    aid = (desc.element_info.automation_id or "").lower()
-                    if query_lower in name or query_lower in aid:
-                        if control_type is None or desc.element_info.control_type == control_type:
-                            return desc
+                    el = self._win.child_window(**kw)
+                    el.wait("exists visible", timeout=0)
+                    return el
                 except Exception:
                     continue
-        except Exception:
-            pass
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.25)
+        return self._scan_descendants(query, types)
 
+    def _scan_descendants(self, query: str, types: list):
+        q = query.lower()
+        try:
+            descendants = self._win.descendants()
+        except Exception:
+            return None
+        for ct in types:
+            for desc in descendants:
+                try:
+                    info = desc.element_info
+                    if ct is not None and info.control_type != ct:
+                        continue
+                    if q in (info.name or "").lower() or q in (info.automation_id or "").lower():
+                        return desc
+                except Exception:
+                    continue
         return None
 
 
@@ -318,9 +428,7 @@ class WindowsDesktop:
             raise RuntimeError(f"click('{name}') all strategies failed: {e}")
 
     def write_text(self, name: str, value: str, timeout: float = 5.0) -> str:
-        el = self._find(name, control_type="Edit", timeout=timeout)
-        if not el:
-            el = self._find(name, timeout=timeout)
+        el = self._find(name, control_type="Edit", timeout=timeout, any_type=True)
         if not el:
             raise RuntimeError(
                 f"fill('{name}') failed: text field not found.\n"
@@ -486,9 +594,7 @@ class WindowsDesktop:
             return el.element_info.name or ""
 
     def select(self, name: str, option: str, timeout: float = 5.0) -> str:
-        el = self._find(name, control_type="ComboBox", timeout=timeout)
-        if not el:
-            el = self._find(name, timeout=timeout)
+        el = self._find(name, control_type="ComboBox", timeout=timeout, any_type=True)
         if not el:
             raise RuntimeError(f"select('{name}') failed: dropdown not found")
 
@@ -513,9 +619,7 @@ class WindowsDesktop:
             raise RuntimeError(f"select('{name}', '{option}') failed: {e}")
 
     def toggle_check(self, name: str, state: bool = True, timeout: float = 5.0) -> str:
-        el = self._find(name, control_type="CheckBox", timeout=timeout)
-        if not el:
-            el = self._find(name, timeout=timeout)
+        el = self._find(name, control_type="CheckBox", timeout=timeout, any_type=True)
         if not el:
             raise RuntimeError(f"check('{name}') failed: checkbox not found")
 
@@ -542,14 +646,27 @@ class WindowsDesktop:
         except Exception as e:
             raise RuntimeError(f"menu('{path}') failed: {e}")
 
-    def type_keys(self, keystrokes: str) -> str:
+    def type_keys(self, keystrokes: str, literal: bool = False) -> str:
+        """Presses shortcuts ('ctrl+s'), sends pywinauto keys ('^s', '{ENTER}') and types other text."""
         self._ensure_connected()
+        if literal:
+            seq = _escape_type_keys(keystrokes)
+        else:
+            presses = parse_keys(keystrokes)
+            seq = to_pywinauto(presses) if presses else _pywinauto_keys(keystrokes)
         try:
-            self._win.type_keys(keystrokes, with_spaces=True)
+            try:
+                self._win.type_keys(seq, with_spaces=True)
+            except Exception as e:
+                # Safe to retry: the COMError comes from focusing, before any key is sent.
+                if type(e).__name__ != "COMError":
+                    raise
+                time.sleep(0.6)
+                self._win.type_keys(seq, with_spaces=True)
             time.sleep(0.1)
             return f"Sent keys: {keystrokes}"
         except Exception as e:
-            raise RuntimeError(f"keys('{keystrokes}') failed: {e}")
+            raise RuntimeError(f"keys('{keystrokes}') failed: {_detail(e)}")
 
 
 

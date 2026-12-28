@@ -3,6 +3,7 @@
 
 'use strict';
 
+const http = require('http');
 const https = require('https');
 const { URL } = require('url');
 
@@ -29,15 +30,24 @@ function _send(method, endpoint, headers, body, label, opts = {}) {
             reject(new Error(`${label}: invalid endpoint URL "${endpoint}"`));
             return;
         }
+        if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+            reject(new Error(`${label}: endpoint must use http or https`));
+            return;
+        }
+        if (opts.signal && opts.signal.aborted) {
+            reject(new Error('Request cancelled by user'));
+            return;
+        }
 
         const reqHeaders = { ...headers };
         if (body != null) {
             reqHeaders['Content-Length'] = Buffer.byteLength(body);
         }
 
-        const req = https.request({
-            hostname: url.hostname,
-            port: url.port || 443,
+        const plain = url.protocol === 'http:';
+        const req = (plain ? http : https).request({
+            hostname: url.hostname.replace(/^\[|\]$/g, ''),
+            port: url.port || (plain ? 80 : 443),
             path: url.pathname + url.search,
             method,
             headers: reqHeaders,
@@ -102,7 +112,18 @@ function _send(method, endpoint, headers, body, label, opts = {}) {
             });
         });
 
-        req.on('error', (e) => reject(new Error(`${label} network error: ${e.message}`)));
+        let cancelled = false;
+        if (opts.signal) {
+            opts.signal.addEventListener('abort', () => {
+                cancelled = true;
+                req.destroy();
+                reject(new Error('Request cancelled by user'));
+            }, { once: true });
+        }
+
+        req.on('error', (e) => {
+            if (!cancelled) reject(new Error(`${label} network error: ${e.message}`));
+        });
 
         req.setTimeout(timeoutMs, () => {
             req.destroy();

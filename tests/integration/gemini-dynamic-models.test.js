@@ -396,8 +396,8 @@ test('REST API: /v1/chat/completions validates thinking_level and reasoning_effo
     let capturedError = null;
     let capturedStatus = 0;
 
-    const mockQueryProvider = async (provider, prompt, filePath, runGemini, onChunk, convId, byokKey, streamRes, byokModelId, runChatgpt, resolvedThinkingLevel) => {
-        capturedThinkingLevel = resolvedThinkingLevel;
+    const mockQueryProvider = async (provider, prompt, opts) => {
+        capturedThinkingLevel = opts.thinkingLevel;
         return { text: 'Mock completion' };
     };
 

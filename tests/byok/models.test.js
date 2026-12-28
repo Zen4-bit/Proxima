@@ -37,16 +37,29 @@ test('exposes frozen default-model / endpoint / max-token maps for all core prov
 });
 
 
-test('resolveModel: falls back to the provider default when nothing is configured', () => {
-    assert.equal(models.resolveModel('chatgpt'), 'chatgpt');
-    assert.equal(models.resolveModel('claude'), 'claude');
+test('resolveModel: falls back to a real provider model id when nothing is configured', () => {
+    assert.equal(models.resolveModel('chatgpt'), 'gpt-4o-mini');
+    assert.equal(models.resolveModel('claude'), 'claude-sonnet-4-5');
+    for (const p of ['chatgpt', 'claude', 'gemini', 'perplexity']) {
+        assert.notEqual(models.resolveModel(p), p, `${p} must resolve to a model id the API accepts`);
+    }
 });
 
 test('resolveModel: a Gemini engine override maps to the real model id', () => {
-    assert.equal(models.resolveModel('gemini', 'pro'), 'gemini-pro');
-    assert.equal(models.resolveModel('gemini', 'flash'), 'gemini-flash');
-    assert.equal(models.resolveModel('gemini', 'argon'), 'gemini-argon');
-    assert.equal(models.resolveModel('gemini', 'bogus-engine'), 'gemini');
+    assert.equal(models.resolveModel('gemini', 'pro'), 'gemini-2.5-pro');
+    assert.equal(models.resolveModel('gemini', 'flash'), 'gemini-2.5-flash');
+    assert.equal(models.resolveModel('gemini', 'argon'), 'gemini-2.5-pro');
+    assert.equal(models.resolveModel('gemini', 'latest'), 'gemini-2.5-flash-lite');
+    assert.equal(models.resolveModel('gemini', 'bogus-engine'), 'gemini-2.5-flash');
+});
+
+test('isAutoModel / getFallbackModels: "auto" and the provider name mean "pick for me"', () => {
+    assert.equal(models.isAutoModel('chatgpt', 'auto'), true);
+    assert.equal(models.isAutoModel('chatgpt', 'chatgpt'), true);
+    assert.equal(models.isAutoModel('chatgpt', null), true);
+    assert.equal(models.isAutoModel('chatgpt', 'gpt-4o'), false);
+    assert.deepEqual(models.getFallbackModels('chatgpt'), ['gpt-4o-mini', 'gpt-4o']);
+    assert.equal(models.getFallbackModels('gemini', 'pro')[0], 'gemini-2.5-pro');
 });
 
 test('resolveModel: an explicit modelId is honored (fail-open when no model list configured)', () => {

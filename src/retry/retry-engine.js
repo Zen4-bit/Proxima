@@ -50,7 +50,7 @@ export const shouldRetry = (error, attempt, maxRetries = 3) => {
 };
 
 export async function withRetry(fn, options = {}) {
-  const { maxRetries = 3, baseDelay = 1, label = 'operation' } = options;
+  const { maxRetries = 3, baseDelay = 1, label = 'operation', retryIf = null } = options;
   let lastError;
 
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
@@ -58,7 +58,10 @@ export async function withRetry(fn, options = {}) {
       return await fn();
     } catch (error) {
       lastError = error;
-      if (!shouldRetry(error, attempt, maxRetries)) {
+      const again = typeof retryIf === 'function'
+        ? attempt < maxRetries && retryIf(error)
+        : shouldRetry(error, attempt, maxRetries);
+      if (!again) {
         throw error;
       }
       const delay = getRetryDelayMs(attempt + 1, baseDelay);

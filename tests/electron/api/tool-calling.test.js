@@ -157,3 +157,36 @@ test('formatToolCallResponse: produces an OpenAI tool_calls completion shape', (
     assert.equal(out.proxima.toolCalling, true);
     assert.ok(typeof out.id === 'string' && out.id.startsWith('chatcmpl-'));
 });
+
+test('buildToolCallingPrompt: names the real tools and never claims "execute" is the only one', () => {
+    const prompt = buildToolCallingPrompt({
+        messages: [{ role: 'user', content: 'hi' }],
+        tools: [{ type: 'function', function: { name: 'read_file' } }, { function: { name: 'write_file' } }],
+    });
+    assert.match(prompt, /Allowed tool names: "read_file", "write_file"\./);
+    assert.doesNotMatch(prompt, /The ONLY tool is "execute"/);
+});
+
+test('buildToolCallingPrompt: several tool results in a row are all sent', () => {
+    const prompt = buildToolCallingPrompt({
+        messages: [
+            { role: 'user', content: 'do both' },
+            { role: 'assistant', tool_calls: [{ id: 'a' }, { id: 'b' }] },
+            { role: 'tool', tool_call_id: 'a', content: 'first result' },
+            { role: 'tool', tool_call_id: 'b', content: [{ type: 'text', text: 'second result' }] },
+        ],
+        tools: [],
+    });
+    assert.match(prompt, /\[TOOL RESULT a\]: first result/);
+    assert.match(prompt, /\[TOOL RESULT b\]: second result/);
+    assert.ok(!prompt.includes('do both'), 'earlier turns are not resent');
+});
+
+test('buildToolCallingPrompt: developer messages count as instructions; bad entries are skipped', () => {
+    const prompt = buildToolCallingPrompt({
+        messages: [null, { role: 'developer', content: 'Be brief.' }, { role: 'user', content: 'q' }],
+        tools: [],
+    });
+    assert.ok(prompt.indexOf('Be brief.') < prompt.indexOf('HOW TO USE TOOLS'));
+    assert.match(prompt, /\[USER\]: q/);
+});

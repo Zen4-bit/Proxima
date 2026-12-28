@@ -1,6 +1,6 @@
 {
   "name": "proxima-sdk",
-  "version": "5.5.0",
+  "version": "6.0.0",
   "description": "Proxima JavaScript SDK",
   "type": "commonjs",
   "main": "proxima.js",

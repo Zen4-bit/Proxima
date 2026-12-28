@@ -1,12 +1,95 @@
 // Proxima — REST API Route Dispatch.
 // Maps HTTP request paths to local AI gateway operations and provider execution handlers.
 
+const fs = require('fs');
+const crypto = require('crypto');
+const { contentToText } = require('./byok/providers/_content.cjs');
+
 const TOOL_DEBUG = process.env.PROXIMA_TOOL_DEBUG === '1';
+const DEBATE_STANCES = ['FOR / supportive', 'AGAINST / critical', 'NEUTRAL / analytical', 'ALTERNATIVE / unconventional'];
+const MAX_CREW_AGENTS = 8;
+const DEFAULT_CREW = Object.freeze([
+    { role: 'Researcher', model: 'perplexity', instruction: 'Research thoroughly.' },
+    { role: 'Writer', model: 'claude', instruction: 'Write detailed response.' },
+    { role: 'Reviewer', model: 'chatgpt', instruction: 'Review and improve.' },
+]);
+
+function itemsOf(r) {
+    if (r && Array.isArray(r.items) && r.items.length > 0) return r.items;
+    const providers = (r && r.providers) || [];
+    return providers.map((provider, i) => ({
+        label: provider,
+        provider,
+        gemini: (r.geminis && r.geminis[i]) || (i === 0 ? r.gemini || null : null),
+        chatgpt: (r.chatgpts && r.chatgpts[i]) || (i === 0 ? r.chatgpt || null : null),
+        byokModelId: (r.byokModelIds && r.byokModelIds[i]) || (i === 0 ? r.byokModelId || null : null),
+    }));
+}
+
+function inputText(input) {
+    if (Array.isArray(input)) return input.map((m) => contentToText(m && m.content)).join('\n');
+    return input == null ? '' : String(input);
+}
+
+// Cancels this request's model calls when the client disconnects first.
+function trackRequest(res, handleMCPRequest) {
+    const controller = new AbortController();
+    const base = `rest-${crypto.randomBytes(6).toString('hex')}`;
+    const issued = [];
+    const onClose = () => {
+        if (res.writableEnded || controller.signal.aborted) return;
+        controller.abort();
+        if (typeof handleMCPRequest !== 'function') return;
+        for (const it of issued) {
+            Promise.resolve()
+                .then(() => handleMCPRequest({ action: 'cancel', provider: it.provider, data: { requestId: it.requestId } }))
+                .catch(() => { });
+        }
+    };
+    if (res && typeof res.once === 'function') res.once('close', onClose);
+    const idFor = (provider) => {
+        const requestId = `${base}-${issued.length + 1}`;
+        issued.push({ provider, requestId });
+        return requestId;
+    };
+    return { signal: controller.signal, idFor };
+}
+
+function openStream(res, model) {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', ...(res._proximaCors || {}) });
+    const id = `chatcmpl-${Date.now()}`;
+    const created = Math.floor(Date.now() / 1000);
+    let sentAny = false;
+    const write = (payload) => {
+        if (res.destroyed || res.writableEnded) return;
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+    const chunk = (text) => {
+        if (!text) return;
+        sentAny = true;
+        write({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: { content: text }, finish_reason: null }] });
+    };
+    const finish = (fullText) => {
+        if (!sentAny && fullText) chunk(fullText);
+        write({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] });
+        if (!res.destroyed && !res.writableEnded) {
+            res.write('data: [DONE]\n\n');
+            res.end();
+        }
+    };
+    return { chunk, finish };
+}
+
+function declaredToolNames(tools) {
+    return (Array.isArray(tools) ? tools : [])
+        .map((t) => ((t && (t.function || t)) || {}).name)
+        .filter((n) => typeof n === 'string' && n);
+}
 
 function createRouteHandler(deps) {
     const {
         API_PREFIX, VERSION, MODEL_ALIASES,
-        sendJSON, sendError, getEnabled, resolveModel, resolveModels, pickBestProvider, extractMessage,
+        sendJSON, sendError, getEnabled, resolveModels, pickBestProvider, extractMessage,
         queryProvider, queryMultiple, formatChatResponse, formatAllResponse, sendStreamResponse, sendStreamToolCallResponse,
         getFormattedStats, handleMCPRequest: getHandler, loadApiKey,
         getDocsPage, getAPIKeyPage, getCLIDocsPage, getWSDocsPage,
@@ -15,6 +98,8 @@ function createRouteHandler(deps) {
         byok,
         getBoundPort,
     } = deps;
+    const fileReadingAllowed = typeof deps.fileReadingAllowed === 'function' ? deps.fileReadingAllowed : () => true;
+    const FILE_READING_OFF = deps.FILE_READING_OFF || 'Reading files is turned off in Proxima.';
 
     return async function handleRoute(method, pathname, body, res, req) {
         const handleMCPRequest = typeof getHandler === 'function' ? getHandler() : null;
@@ -29,18 +114,21 @@ function createRouteHandler(deps) {
         }
 
         if (method === 'POST' && pathname === `${API_PREFIX}/chat/completions`) {
-            const fn = (body.function || '').toLowerCase().trim();
+            const fn = String(body.function || '').toLowerCase().trim();
 
-            const fs = require('fs');
             const filePath = body.filePath || null;
-            if (filePath && !fs.existsSync(filePath)) {
-                return sendError(res, 400, `File not found at local path: ${filePath}`);
+            if (filePath) {
+                let stat = null;
+                try { stat = fs.statSync(filePath); } catch { }
+                if (!stat) return sendError(res, 400, `File not found at local path: ${filePath}`);
+                if (!stat.isFile()) return sendError(res, 400, `Not a file: ${filePath}`);
+                if (!fileReadingAllowed()) return sendError(res, 403, FILE_READING_OFF, 'forbidden');
             }
 
             // Thinking level / reasoning effort extraction and validation
             let requestedThinking = body.thinking_level !== undefined ? String(body.thinking_level).toLowerCase().trim() : null;
             let requestedReasoning = body.reasoning_effort !== undefined ? String(body.reasoning_effort).toLowerCase().trim() : null;
-            
+
             let mappedReasoning = null;
             if (requestedReasoning) {
                 if (['none', 'default', 'auto'].includes(requestedReasoning)) mappedReasoning = 'default';
@@ -60,102 +148,90 @@ function createRouteHandler(deps) {
                 return sendError(res, 400, `Conflicting parameters: thinking_level ("${body.thinking_level}") and reasoning_effort ("${body.reasoning_effort}") cannot have different values.`, 'invalid_request_error');
             }
 
-            const resolvedThinkingLevel = requestedThinking || mappedReasoning || null;
-
-            let modelInput = body.model || 'auto';
-            if (filePath && (modelInput === 'auto' || modelInput === 'all')) {
-                modelInput = 'gemini';
-            }
-
-            const resolved = resolveModels(modelInput, body._byokKey);
-            if (resolved.mode === 'error') return sendError(res, 404, resolved.error, 'model_not_found');
-
+            const thinkingLevel = requestedThinking || mappedReasoning || null;
             const wantStream = body.stream === true;
+            const byokKey = body._byokKey || null;
+            const tracker = trackRequest(res, handleMCPRequest);
 
-            let gemini = resolved.gemini || null;
-            let chatgpt = resolved.chatgpt || null;
-            if (!resolved.byokModelId && resolved.mode === 'single' && resolved.providers[0] === 'gemini') {
-                if (!body.model || body.model === 'auto' || body.model === 'gemini') {
-                    gemini = filePath ? 'pro' : 'auto';
+            const enabledNow = () => {
+                try { return (typeof getEnabled === 'function' && getEnabled()) || []; } catch { return []; }
+            };
+
+            const chooseModel = (defaultModel) => {
+                const unnamed = !body.model || body.model === 'auto';
+                let m = unnamed ? (defaultModel || 'auto') : body.model;
+                if (unnamed && m !== 'auto' && m !== 'all' && !enabledNow().includes(m)) m = 'auto';
+                if (filePath && (m === 'auto' || m === 'all')) m = enabledNow().includes('gemini') ? 'gemini' : 'auto';
+                return m;
+            };
+
+            const engineFor = (item, requested, fallback = 'auto') => {
+                if (item.provider !== 'gemini' || item.byokModelId) return item.gemini || null;
+                const named = typeof requested === 'string' ? requested.toLowerCase().trim() : null;
+                if (!requested || named === 'auto' || named === 'gemini') return filePath ? 'pro' : (item.gemini || fallback);
+                return item.gemini || null;
+            };
+
+            const callOptions = (item, requested, extra = {}) => ({
+                filePath,
+                gemini: engineFor(item, requested, extra.fallbackEngine),
+                chatgpt: item.chatgpt || null,
+                byokModelId: item.byokModelId || null,
+                byokKey,
+                thinkingLevel,
+                conversationId: extra.conversationId === undefined ? conversationId : extra.conversationId,
+                onChunk: extra.onChunk || null,
+                tools: extra.tools || null,
+                requestId: tracker.idFor(item.provider),
+                signal: tracker.signal,
+            });
+
+            const fail = (e) => {
+                const message = (e && e.message) || String(e);
+                if (res.destroyed) return;
+                if (res.headersSent) {
+                    try { res.write(`data: ${JSON.stringify({ error: { message } })}\n\n`); res.write('data: [DONE]\n\n'); res.end(); } catch { try { res.end(); } catch { } }
+                } else {
+                    sendError(res, 500, message);
                 }
-            }
+            };
+
+            const answerSingle = async (item, input, requested, extraFields = {}) => {
+                const stream = wantStream && item.provider === 'gemini' ? openStream(res, item.provider) : null;
+                const result = await queryProvider(item.provider, input, callOptions(item, requested, { onChunk: stream ? stream.chunk : null }));
+                if (stream) return stream.finish(result.text);
+                if (wantStream) return sendStreamResponse(res, result.text, item.provider);
+                return sendJSON(res, 200, { ...formatChatResponse(result, item.provider, inputText(input)), ...extraFields });
+            };
+
+            const answerMany = async (items, input, extraFields = {}) => {
+                const multi = await queryMultiple(items, input, {
+                    filePath, byokKey, thinkingLevel, signal: tracker.signal, requestIdFor: tracker.idFor,
+                });
+                return sendJSON(res, 200, { ...formatAllResponse(multi), ...extraFields });
+            };
 
             async function run(prompt, defaultModel, extraFields = {}) {
-                let runModelInput = body.model || defaultModel || 'auto';
-                if (filePath && runModelInput === 'auto') {
-                    runModelInput = 'gemini';
-                }
-                const r = resolveModels(runModelInput, body._byokKey);
-                if (r.mode === 'error') return sendError(res, 404, r.error);
-                
-                let runGemini = r.gemini || null;
-                if (!r.byokModelId && r.mode === 'single' && r.providers[0] === 'gemini' && (!body.model || body.model === 'auto')) {
-                    runGemini = filePath ? 'pro' : 'auto';
-                }
-                let runChatgpt = r.chatgpt || null;
-
+                const requested = chooseModel(defaultModel);
+                const r = resolveModels(requested, byokKey);
+                if (r.mode === 'error') return sendError(res, 404, r.error, 'model_not_found');
+                const items = itemsOf(r);
                 try {
-                    if (r.mode === 'single') {
-                        let onChunk = null;
-                        let streamedAny = false;
-                        const clientCloseHandler = () => {
-                            if (!res.writableEnded && handleMCPRequest) {
-                                handleMCPRequest({ action: 'cancel', provider: r.providers[0] });
-                            }
-                        };
-                        if (req && typeof req.once === 'function') {
-                            req.once('close', clientCloseHandler);
-                        }
-
-                        if (wantStream && r.providers[0] === 'gemini') {
-                            res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', ...(res._proximaCors || {}) });
-                            const id = `chatcmpl-${Date.now()}`;
-                            const created = Math.floor(Date.now() / 1000);
-                            onChunk = (chunk) => {
-                                if (res.destroyed || res.writableEnded) return;
-                                streamedAny = true;
-                                res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: r.providers[0], choices: [{ index: 0, delta: { content: chunk }, finish_reason: null }] })}\n\n`);
-                            };
-                        }
-
-                        let result;
-                        try {
-                            result = await queryProvider(r.providers[0], prompt, filePath, runGemini, onChunk, conversationId, body._byokKey, null, r.byokModelId, runChatgpt, resolvedThinkingLevel);
-                        } finally {
-                            if (req && typeof req.removeListener === 'function') {
-                                req.removeListener('close', clientCloseHandler);
-                            }
-                        }
-
-                        if (wantStream) {
-                            if (r.providers[0] !== 'gemini') {
-                                sendStreamResponse(res, result.text, r.providers[0]);
-                            } else {
-                                const id = `chatcmpl-${Date.now()}`;
-                                const created = Math.floor(Date.now() / 1000);
-                                // Non-streaming fallback chunk
-                                if (!streamedAny && result.text) {
-                                    res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: r.providers[0], choices: [{ index: 0, delta: { content: result.text }, finish_reason: null }] })}\n\n`);
-                                }
-                                res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: r.providers[0], choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
-                                res.write('data: [DONE]\n\n'); 
-                                res.end();
-                            }
-                        } else {
-                            sendJSON(res, 200, { ...formatChatResponse(result, r.providers[0]), ...extraFields });
-                        }
-                    } else {
-                        const multi = await queryMultiple(r.providers, prompt, body._byokKey, filePath);
-                        sendJSON(res, 200, { ...formatAllResponse(multi), ...extraFields });
-                    }
+                    if (r.mode === 'single') return await answerSingle(items[0], prompt, requested, extraFields);
+                    return await answerMany(items, prompt, extraFields);
                 } catch (e) {
-                    if (res.headersSent) {
-                        // Terminal SSE error
-                        try { res.write(`data: ${JSON.stringify({ error: { message: e.message } })}\n\n`); res.write('data: [DONE]\n\n'); res.end(); } catch { try { res.end(); } catch { } }
-                    } else {
-                        sendError(res, 500, e.message);
-                    }
+                    return fail(e);
                 }
+            }
+
+            if (fn === 'ddg_search' || (fn === 'search' && String(body.engine || '').toLowerCase() === 'duckduckgo')) {
+                const query = extractMessage(body);
+                if (!query) return sendError(res, 400, 'message required');
+                try {
+                    const results = await searchDDG(query, { maxResults: body.maxResults || 8 });
+                    const engine = results.engine || 'duckduckgo';
+                    return sendJSON(res, 200, { id: `proxima-${Date.now()}`, object: 'chat.completion', model: engine, choices: [{ index: 0, message: { role: 'assistant', content: formatResultsMarkdown(results) }, finish_reason: 'stop' }], proxima: { function: 'ddg_search', engine, query, totalResults: results.totalResults, searchTimeMs: results.searchTimeMs, results: results.results } });
+                } catch (e) { return sendError(res, 500, `Search failed: ${e.message}`); }
             }
 
             if (fn === 'search') {
@@ -181,12 +257,14 @@ function createRouteHandler(deps) {
 
             if (fn === 'code') {
                 const action = body.action || 'generate';
+                const lang = body.language || '';
+                const code = body.code || (action !== 'generate' ? extractMessage(body) : null);
                 let prompt;
                 switch (action) {
-                    case 'generate': { const desc = body.description || extractMessage(body); if (!desc) return sendError(res, 400, 'description required'); prompt = `Generate ${body.language || 'JavaScript'} code:\n${desc}\n\nProvide clean, production-ready code.`; break; }
-                    case 'review': if (!body.code) return sendError(res, 400, 'code required'); prompt = `Review this ${body.language || ''} code for bugs, performance, security:\n\`\`\`${body.language || ''}\n${body.code}\n\`\`\``; break;
-                    case 'debug': if (!body.code && !body.error) return sendError(res, 400, 'code or error required'); prompt = 'Debug:\n'; if (body.code) prompt += `\`\`\`${body.language || ''}\n${body.code}\n\`\`\`\n`; if (body.error) prompt += `Error: ${body.error}\n`; prompt += 'Identify the bug, explain, and fix.'; break;
-                    case 'explain': if (!body.code) return sendError(res, 400, 'code required'); prompt = `Explain this ${body.language || ''} code:\n\`\`\`${body.language || ''}\n${body.code}\n\`\`\``; break;
+                    case 'generate': { const desc = body.description || extractMessage(body); if (!desc) return sendError(res, 400, 'description required'); prompt = `Generate ${lang || 'JavaScript'} code:\n${desc}\n\nProvide clean, production-ready code.`; break; }
+                    case 'review': if (!code) return sendError(res, 400, 'code required'); prompt = `Review this ${lang} code for bugs, performance, security:\n\`\`\`${lang}\n${code}\n\`\`\``; break;
+                    case 'debug': if (!code && !body.error) return sendError(res, 400, 'code or error required'); prompt = 'Debug:\n'; if (code) prompt += `\`\`\`${lang}\n${code}\n\`\`\`\n`; if (body.error) prompt += `Error: ${body.error}\n`; prompt += 'Identify the bug, explain, and fix.'; break;
+                    case 'explain': if (!code) return sendError(res, 400, 'code required'); prompt = `Explain this ${lang} code:\n\`\`\`${lang}\n${code}\n\`\`\``; break;
                     default: return sendError(res, 400, `Unknown action: ${action}`);
                 }
                 return run(prompt, 'claude', { function: 'code', action });
@@ -209,22 +287,23 @@ function createRouteHandler(deps) {
             if (fn === 'debate') {
                 const topic = body.topic || extractMessage(body);
                 if (!topic) return sendError(res, 400, 'topic required');
-                const sides = body.sides || 2;
-                const r2 = resolveModels(body.model || 'all');
-                if (r2.mode === 'error') return sendError(res, 404, r2.error);
-                if (r2.providers.length < 2) return run(`Debate from ${sides} perspectives:\n\nTopic: ${topic}`, 'auto', { function: 'debate', topic });
+                const sides = Math.min(Math.max(parseInt(body.sides, 10) || 2, 2), DEBATE_STANCES.length);
+                const r2 = resolveModels(body.model || 'all', byokKey);
+                if (r2.mode === 'error') return sendError(res, 404, r2.error, 'model_not_found');
+                const debaters = itemsOf(r2).slice(0, sides);
+                if (debaters.length < 2) return run(`Debate from ${sides} perspectives:\n\nTopic: ${topic}`, 'auto', { function: 'debate', topic });
 
-                const stances = ['FOR / supportive', 'AGAINST / critical', 'NEUTRAL / analytical', 'ALTERNATIVE / unconventional'];
                 const results = {}, timings = {};
-                await Promise.all(r2.providers.slice(0, sides).map(async (p, i) => {
-                    let runEngine2 = (r2.geminis && r2.geminis[i]) || null;
-                    if (p === 'gemini' && (!body.model || body.model === 'auto')) {
-                        runEngine2 = filePath ? 'pro' : 'latest';
-                    }
-                    try { const r = await queryProvider(p, `You are debating. Position: ${stances[i]}.\n\nTopic: ${topic}\n\nPresent strongest arguments.`, filePath, runEngine2, null, null, body._byokKey); results[p] = { stance: stances[i], response: r.text }; timings[p] = r.responseTimeMs; }
-                    catch (e) { results[p] = { stance: stances[i], error: e.message }; }
+                await Promise.all(debaters.map(async (item, i) => {
+                    const stance = DEBATE_STANCES[i];
+                    try {
+                        const r = await queryProvider(item.provider, `You are debating. Position: ${stance}.\n\nTopic: ${topic}\n\nPresent strongest arguments.`, callOptions(item, body.model, { fallbackEngine: 'latest', conversationId: null }));
+                        results[item.label] = { stance, response: r.text };
+                        timings[item.label] = r.responseTimeMs;
+                    } catch (e) { results[item.label] = { stance, error: e.message }; }
                 }));
-                return sendJSON(res, 200, { id: `proxima-${Date.now()}`, object: 'chat.completion', model: 'debate', topic, perspectives: results, timings, proxima: { function: 'debate', providers: r2.providers.slice(0, sides) } });
+                if (res.destroyed) return;
+                return sendJSON(res, 200, { id: `proxima-${Date.now()}`, object: 'chat.completion', model: 'debate', topic, perspectives: results, timings, proxima: { function: 'debate', providers: debaters.map((d) => d.label) } });
             }
 
             if (fn === 'scrape') {
@@ -236,27 +315,14 @@ function createRouteHandler(deps) {
                 } catch (e) { return sendError(res, 500, `Scrape failed: ${e.message}`); }
             }
 
-            if (fn === 'ddg_search' || (fn === 'search' && body.engine === 'duckduckgo')) {
-                const query = extractMessage(body);
-                if (!query) return sendError(res, 400, 'message required');
-                try {
-                    const results = await searchDDG(query, { maxResults: body.maxResults || 8 });
-                    return sendJSON(res, 200, { id: `proxima-${Date.now()}`, object: 'chat.completion', model: 'duckduckgo', choices: [{ index: 0, message: { role: 'assistant', content: formatResultsMarkdown(results) }, finish_reason: 'stop' }], proxima: { function: 'ddg_search', query, totalResults: results.totalResults, searchTimeMs: results.searchTimeMs, results: results.results } });
-                } catch (e) { return sendError(res, 500, `Search failed: ${e.message}`); }
-            }
-
             if (fn === 'crew') {
                 const task = extractMessage(body);
                 if (!task) return sendError(res, 400, 'message required');
-                const agents = body.agents || [
-                    { role: 'Researcher', model: 'perplexity', instruction: 'Research thoroughly.' },
-                    { role: 'Writer', model: 'claude', instruction: 'Write detailed response.' },
-                    { role: 'Reviewer', model: 'chatgpt', instruction: 'Review and improve.' }
-                ];
+                const custom = body.agents !== undefined && body.agents !== null;
+                const agents = custom ? body.agents : DEFAULT_CREW;
                 if (!Array.isArray(agents)) {
                     return sendError(res, 400, '"agents" must be an array.');
                 }
-                const MAX_CREW_AGENTS = 8;
                 if (agents.length === 0) {
                     return sendError(res, 400, '"agents" must contain at least one agent.');
                 }
@@ -265,33 +331,61 @@ function createRouteHandler(deps) {
                 }
                 const crewResults = {}, crewTimings = {};
                 let prev = task;
-                for (const agent of agents) {
-                    const p = pickBestProvider(resolveModel(agent.model || 'auto'));
-                    if (!p) { crewResults[agent.role] = { error: `${agent.model} not available` }; continue; }
-                    const prompt = `You are a ${agent.role}. ${agent.instruction || ''}\n\nTASK: ${task}\n\n${prev !== task ? `PREVIOUS OUTPUT:\n${prev}\n\n` : ''}`;
-                    let runEngineCrew = null;
-                    if (p === 'gemini') {
-                        const resolvedAgent = resolveModels(agent.model || 'auto');
-                        runEngineCrew = resolvedAgent.gemini || (filePath ? 'pro' : 'latest');
-                    }
-                    try { const r = await queryProvider(p, prompt, filePath, runEngineCrew, null, null, body._byokKey); crewResults[agent.role] = { provider: p, response: r.text, responseTimeMs: r.responseTimeMs }; crewTimings[agent.role] = r.responseTimeMs; prev = r.text; }
-                    catch (e) { crewResults[agent.role] = { provider: p, error: e.message }; }
+                let finalText = null;
+                for (let i = 0; i < agents.length; i++) {
+                    if (tracker.signal.aborted) break;
+                    const agent = agents[i] && typeof agents[i] === 'object' ? agents[i] : {};
+                    const baseRole = typeof agent.role === 'string' && agent.role.trim() ? agent.role.trim() : `Agent ${i + 1}`;
+                    const role = crewResults[baseRole] ? `${baseRole} (${i + 1})` : baseRole;
+                    let wanted = agent.model || 'auto';
+                    if (!custom && !enabledNow().includes(wanted)) wanted = 'auto';
+                    const ra = resolveModels(wanted, byokKey);
+                    const item = ra.mode === 'error' ? null : itemsOf(ra)[0];
+                    if (!item) { crewResults[role] = { error: `${agent.model || 'auto'} not available` }; continue; }
+                    const prompt = `You are a ${baseRole}. ${agent.instruction || ''}\n\nTASK: ${task}\n\n${prev !== task ? `PREVIOUS OUTPUT:\n${prev}\n\n` : ''}`;
+                    try {
+                        const r = await queryProvider(item.provider, prompt, callOptions(item, wanted, { fallbackEngine: 'latest', conversationId: null }));
+                        crewResults[role] = { provider: item.provider, response: r.text, responseTimeMs: r.responseTimeMs };
+                        crewTimings[role] = r.responseTimeMs;
+                        prev = r.text;
+                        finalText = r.text;
+                    } catch (e) { crewResults[role] = { provider: item.provider, error: e.message }; }
                 }
-                const final = crewResults[agents[agents.length - 1].role]?.response || 'Crew failed.';
-                return sendJSON(res, 200, { id: `proxima-${Date.now()}`, object: 'chat.completion', model: 'crew', choices: [{ index: 0, message: { role: 'assistant', content: final }, finish_reason: 'stop' }], proxima: { function: 'crew', task, agents: Object.keys(crewResults), pipeline: crewResults, timings: crewTimings, totalTimeMs: Object.values(crewTimings).reduce((a, b) => a + b, 0) } });
+                if (res.destroyed) return;
+                if (finalText === null) {
+                    const reasons = Object.entries(crewResults).map(([role, r]) => `${role}: ${r.error || 'no answer'}`).join('; ');
+                    return sendError(res, 500, `Every crew agent failed. ${reasons}`);
+                }
+                return sendJSON(res, 200, { id: `proxima-${Date.now()}`, object: 'chat.completion', model: 'crew', choices: [{ index: 0, message: { role: 'assistant', content: finalText }, finish_reason: 'stop' }], proxima: { function: 'crew', task, agents: Object.keys(crewResults), pipeline: crewResults, timings: crewTimings, totalTimeMs: Object.values(crewTimings).reduce((a, b) => a + b, 0) } });
             }
+
+            const modelInput = chooseModel('auto');
+            const resolved = resolveModels(modelInput, byokKey);
+            if (resolved.mode === 'error') return sendError(res, 404, resolved.error, 'model_not_found');
+            const items = itemsOf(resolved);
 
             if (body.tools && Array.isArray(body.tools) && body.tools.length > 0) {
                 try {
-                    const provider = resolved.mode === 'single' ? resolved.providers[0] : pickBestProvider();
-                    if (!provider) return sendError(res, 503, 'No provider available');
+                    let item = resolved.mode === 'single' ? items[0] : null;
+                    if (!item) {
+                        const best = pickBestProvider();
+                        item = best ? { label: best, provider: best, gemini: null, chatgpt: null, byokModelId: null } : null;
+                    }
+                    if (!item) return sendError(res, 503, 'No provider available');
+                    const provider = item.provider;
 
-                    const isByokActive = !!(body._byokKey || (byok.keys.isEnabled() ? byok.keys.getKey(provider) : null));
+                    const isByokActive = !!(byokKey || (byok.keys.isEnabled() ? byok.keys.getKey(provider) : null));
 
                     if (isByokActive) {
+                        let history = Array.isArray(body.messages) && body.messages.length > 0 ? body.messages : null;
+                        if (!history) {
+                            const single = extractMessage(body);
+                            if (!single) return sendError(res, 400, 'No message provided');
+                            history = [{ role: 'user', content: single }];
+                        }
                         if (TOOL_DEBUG) console.log('[TOOL-CALL/BYOK] Native Tool Calling | Provider:', provider, '| Tools:', body.tools.length);
-                        const result = await queryProvider(provider, body.messages, filePath, gemini, null, conversationId, body._byokKey, body.tools, resolved.byokModelId);
-                        
+                        const result = await queryProvider(provider, history, callOptions(item, modelInput, { tools: body.tools }));
+
                         if (result.toolCalls && result.toolCalls.length > 0) {
                             if (TOOL_DEBUG) console.log('[TOOL-CALL/BYOK] [OK] Native tool_calls, count:', result.toolCalls.length);
                             if (wantStream) {
@@ -302,15 +396,17 @@ function createRouteHandler(deps) {
                         } else {
                             if (TOOL_DEBUG) console.log('[TOOL-CALL/BYOK] [FAIL] No native tool calls returned, sending as text');
                             if (wantStream) sendStreamResponse(res, result.text, provider);
-                            else sendJSON(res, 200, formatChatResponse(result, provider));
+                            else sendJSON(res, 200, formatChatResponse(result, provider, inputText(history)));
                         }
                     } else {
                         const toolPrompt = buildToolCallingPrompt(body);
                         if (!toolPrompt) return sendError(res, 400, 'No message provided');
                         if (TOOL_DEBUG) console.log('[TOOL-CALL/Legacy] Provider:', provider, '| Tools:', body.tools.length);
-                        const result = await queryProvider(provider, toolPrompt, filePath, gemini, null, conversationId, body._byokKey, null, resolved.byokModelId, chatgpt, resolvedThinkingLevel);
+                        const result = await queryProvider(provider, toolPrompt, callOptions(item, modelInput));
                         if (TOOL_DEBUG) console.log('[TOOL-CALL/Legacy] Response text (first 300):', JSON.stringify(result.text?.slice(0, 300)));
-                        const parsed = parseToolCallResponse(result.text);
+                        const parsed = body.tool_choice === 'none'
+                            ? { isToolCall: false, toolCalls: null, text: result.text }
+                            : parseToolCallResponse(result.text, declaredToolNames(body.tools));
                         if (TOOL_DEBUG) console.log('[TOOL-CALL/Legacy] Parsed:', parsed.isToolCall, '| toolCalls:', parsed.toolCalls?.length || 0);
                         if (parsed.isToolCall) {
                             if (TOOL_DEBUG) console.log('[TOOL-CALL/Legacy] [OK] Returning tool_calls to client, stream:', wantStream);
@@ -322,59 +418,21 @@ function createRouteHandler(deps) {
                         } else {
                             if (TOOL_DEBUG) console.log('[TOOL-CALL/Legacy] [FAIL] No tool call detected, returning as text');
                             if (wantStream) sendStreamResponse(res, result.text, provider);
-                            else sendJSON(res, 200, formatChatResponse(result, provider));
+                            else sendJSON(res, 200, formatChatResponse(result, provider, toolPrompt));
                         }
                     }
-                } catch (e) { console.error('[TOOL-CALL] Error:', e.message); sendError(res, 500, e.message); }
+                } catch (e) { console.error('[TOOL-CALL] Error:', e.message); fail(e); }
                 return;
             }
 
             const message = extractMessage(body);
             if (!message) return sendError(res, 400, 'No message provided');
+            const input = Array.isArray(body.messages) && body.messages.length > 0 ? body.messages : message;
             try {
-                if (resolved.mode === 'single') {
-                    const provider = resolved.providers[0];
-                    const isByokActive = !!(body._byokKey || (byok.keys.isEnabled() ? byok.keys.getKey(provider) : null));
-                    const inputMessage = isByokActive ? (body.messages || message) : message;
-
-                    let onChunk = null;
-                    let streamedAny = false;
-                    if (wantStream && provider === 'gemini') {
-                        res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', 'Connection': 'keep-alive', ...(res._proximaCors || {}) });
-                        const id = `chatcmpl-${Date.now()}`;
-                        const created = Math.floor(Date.now() / 1000);
-                        onChunk = (chunk) => {
-                            if (res.destroyed || res.writableEnded) return;
-                            streamedAny = true;
-                            res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: provider, choices: [{ index: 0, delta: { content: chunk }, finish_reason: null }] })}\n\n`);
-                        };
-                    }
-
-                    const result = await queryProvider(provider, inputMessage, filePath, gemini, onChunk, conversationId, body._byokKey, null, resolved.byokModelId, chatgpt, resolvedThinkingLevel);
-
-                    if (wantStream) {
-                        if (provider !== 'gemini') {
-                            sendStreamResponse(res, result.text, provider);
-                        } else {
-                            const id = `chatcmpl-${Date.now()}`;
-                            const created = Math.floor(Date.now() / 1000);
-                            if (!streamedAny && result.text) {
-                                res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: provider, choices: [{ index: 0, delta: { content: result.text }, finish_reason: null }] })}\n\n`);
-                            }
-                            res.write(`data: ${JSON.stringify({ id, object: 'chat.completion.chunk', created, model: provider, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] })}\n\n`);
-                            res.write('data: [DONE]\n\n');
-                            res.end();
-                        }
-                    } else {
-                        sendJSON(res, 200, formatChatResponse(result, provider));
-                    }
-                } else sendJSON(res, 200, formatAllResponse(await queryMultiple(resolved.providers, message, body._byokKey, filePath)));
+                if (resolved.mode === 'single') await answerSingle(items[0], input, modelInput);
+                else await answerMany(items, input);
             } catch (e) {
-                if (res.headersSent) {
-                    try { res.write(`data: ${JSON.stringify({ error: { message: e.message } })}\n\n`); res.write('data: [DONE]\n\n'); res.end(); } catch { try { res.end(); } catch { } }
-                } else {
-                    sendError(res, 500, e.message);
-                }
+                fail(e);
             }
             return;
         }
@@ -595,22 +653,40 @@ function createRouteHandler(deps) {
             if (!target) {
                 return sendError(res, 400, `Unknown or disabled provider: ${requested}`);
             }
+            if (typeof handleMCPRequest !== 'function') return sendError(res, 503, 'Proxima is still starting. Try again in a moment.');
             try { const r = await handleMCPRequest({ action: 'newConversation', provider: target, data: {} }); return sendJSON(res, 200, { success: true, provider: target, result: r }); }
             catch (e) { return sendError(res, 500, e.message); }
         }
 
         if (method === 'GET' && (pathname === `${API_PREFIX}/openapi.json` || pathname === '/openapi.json')) {
-            try { return sendJSON(res, 200, JSON.parse(require('fs').readFileSync(require('path').join(__dirname, '..', '..', 'docs', 'openapi.json'), 'utf8'))); }
+            try { return sendJSON(res, 200, JSON.parse(fs.readFileSync(require('path').join(__dirname, '..', '..', 'docs', 'openapi.json'), 'utf8'))); }
             catch (e) { return sendError(res, 500, 'OpenAPI spec not found'); }
         }
 
         if (method === 'POST' && pathname.startsWith('/api/ask/')) {
-            const model = resolveModel(pathname.split('/').pop()); const message = extractMessage(body);
+            const message = extractMessage(body);
             if (!message) return sendError(res, 400, 'message required');
-            if (model === 'all') { try { const r = await queryMultiple(getEnabled(), message, body._byokKey); return sendJSON(res, 200, { success: true, responses: r.results, timings: r.timings }); } catch (e) { return sendError(res, 500, e.message); } }
-            const p = pickBestProvider(model); if (!p) return sendError(res, 503, 'not available');
-            try { const r = await queryProvider(p, message, null, null, null, conversationId, body._byokKey); return sendJSON(res, 200, { success: true, provider: p, response: r.text, responseTimeMs: r.responseTimeMs }); }
-            catch (e) { return sendError(res, 500, e.message); }
+            let name = '';
+            try { name = decodeURIComponent(pathname.slice('/api/ask/'.length)).replace(/\/+$/, '').trim(); }
+            catch { return sendError(res, 400, 'Malformed model name.'); }
+            const rr = resolveModels(name || 'auto', body._byokKey || null);
+            if (rr.mode === 'error') return sendError(res, 503, rr.error);
+            const tracker = trackRequest(res, handleMCPRequest);
+            try {
+                if (rr.mode !== 'single') {
+                    const r = await queryMultiple(itemsOf(rr), message, { byokKey: body._byokKey || null, signal: tracker.signal, requestIdFor: tracker.idFor });
+                    return sendJSON(res, 200, { success: true, responses: r.results, timings: r.timings });
+                }
+                const it = itemsOf(rr)[0];
+                const r = await queryProvider(it.provider, message, {
+                    gemini: it.gemini, chatgpt: it.chatgpt, byokModelId: it.byokModelId, conversationId,
+                    byokKey: body._byokKey || null, requestId: tracker.idFor(it.provider), signal: tracker.signal,
+                });
+                return sendJSON(res, 200, { success: true, provider: it.provider, response: r.text, responseTimeMs: r.responseTimeMs });
+            } catch (e) {
+                if (res.destroyed) return;
+                return sendError(res, 500, e.message);
+            }
         }
 
         if (method === 'GET' && pathname === '/api/status') {
@@ -644,8 +720,8 @@ function createRouteHandler(deps) {
             const { provider, key } = body;
             if (!provider || !key) return sendError(res, 400, '"provider" and "key" are required.');
             try {
-                byok.keys.saveKey(provider, key);
-                return sendJSON(res, 200, { success: true, provider, message: `BYOK key saved for ${provider}.` });
+                const saved = byok.keys.saveKey(provider, key) || {};
+                return sendJSON(res, 200, { success: true, provider, message: `BYOK key saved for ${provider}.`, ...(saved.warning ? { warning: saved.warning } : {}) });
             } catch (e) {
                 return sendError(res, 400, e.message);
             }
@@ -686,7 +762,7 @@ function createRouteHandler(deps) {
             if (!provider || !key) return sendError(res, 400, '"provider" and "key" are required.');
             try {
                 const result = await byok.callProvider(provider, key, 'Say "hello" in one word.', {});
-                return sendJSON(res, 200, { success: true, provider, response: result.text.slice(0, 100), responseTimeMs: result.responseTimeMs });
+                return sendJSON(res, 200, { success: true, provider, response: String(result.text || '').slice(0, 100), responseTimeMs: result.responseTimeMs });
             } catch (e) {
                 return sendJSON(res, 200, { success: false, provider, error: e.message });
             }
@@ -772,108 +848,6 @@ function createRouteHandler(deps) {
                 return sendJSON(res, 200, { success: true, provider, model, enabled: toggleEnabled });
             } catch (e) {
                 return sendJSON(res, 400, { success: false, error: e.message });
-            }
-        }
-
-        if (method === 'GET' && pathname === `${API_PREFIX}/brain/stats`) {
-            return sendJSON(res, 200, byok.brain.getStats());
-        }
-
-        if (method === 'GET' && pathname === `${API_PREFIX}/brain/recall`) {
-            return sendJSON(res, 200, { facts: byok.brain.recall.list() });
-        }
-
-        if (method === 'POST' && pathname === `${API_PREFIX}/brain/recall`) {
-            const { key, text, confidence, category } = body;
-            if (!key || !text) return sendError(res, 400, '"key" and "text" are required.');
-            const result = byok.brain.recall.save(key, text, {
-                confidence: confidence || 0.70,
-                category: category || 'general',
-            });
-            return sendJSON(res, 200, result);
-        }
-
-        if (method === 'DELETE' && (pathname.startsWith(`${API_PREFIX}/brain/recall/`) || pathname === `${API_PREFIX}/brain/recall`)) {
-            const raw = pathname.startsWith(`${API_PREFIX}/brain/recall/`)
-                ? pathname.slice(`${API_PREFIX}/brain/recall/`.length).replace(/\/+$/, '')
-                : '';
-            let key = '';
-            try { key = decodeURIComponent(raw).trim(); } catch { return sendError(res, 400, 'Malformed key identifier.'); }
-            if (!key) return sendError(res, 400, 'Recall key is required.');
-            const result = byok.brain.recall.remove(key);
-            return sendJSON(res, 200, result);
-        }
-
-        if (method === 'GET' && pathname === `${API_PREFIX}/brain/recall/pending`) {
-            return sendJSON(res, 200, { pending: byok.brain.recall.listPending() });
-        }
-
-        if (method === 'POST' && pathname === `${API_PREFIX}/brain/recall/approve`) {
-            const { key } = body;
-            if (!key) return sendError(res, 400, '"key" is required.');
-            const result = byok.brain.recall.approve(key);
-            return sendJSON(res, 200, result);
-        }
-
-        if (method === 'POST' && pathname === `${API_PREFIX}/brain/recall/reject`) {
-            const { key } = body;
-            if (!key) return sendError(res, 400, '"key" is required.');
-            const result = byok.brain.recall.reject(key);
-            return sendJSON(res, 200, result);
-        }
-
-        if (method === 'GET' && pathname === `${API_PREFIX}/brain/experience`) {
-            return sendJSON(res, 200, { entries: byok.brain.experience.list() });
-        }
-
-        if (method === 'POST' && pathname === `${API_PREFIX}/brain/experience`) {
-            const { trigger, fix, tags, context, source } = body;
-            if (!trigger || !fix) return sendError(res, 400, '"trigger" and "fix" are required.');
-            const result = byok.brain.experience.save({ trigger, fix, tags: tags || [], context, source });
-            return sendJSON(res, 200, result);
-        }
-
-        if (method === 'GET' && pathname === `${API_PREFIX}/brain/skills`) {
-            return sendJSON(res, 200, { skills: byok.brain.skills.list() });
-        }
-
-        if (method === 'POST' && pathname === `${API_PREFIX}/brain/skills`) {
-            const { name, description, tags, content } = body;
-            if (!name || !description || !content) {
-                return sendError(res, 400, '"name", "description", and "content" are required.');
-            }
-            const result = byok.brain.skills.save(name, description, tags || [], content, 'api');
-            return sendJSON(res, 200, result);
-        }
-
-        if (method === 'DELETE' && (pathname.startsWith(`${API_PREFIX}/brain/skills/`) || pathname === `${API_PREFIX}/brain/skills`)) {
-            const raw = pathname.startsWith(`${API_PREFIX}/brain/skills/`)
-                ? pathname.slice(`${API_PREFIX}/brain/skills/`.length).replace(/\/+$/, '')
-                : '';
-            let name = '';
-            try { name = decodeURIComponent(raw).trim(); } catch { return sendError(res, 400, 'Malformed skill name identifier.'); }
-            if (!name) return sendError(res, 400, 'Skill name is required.');
-            const result = byok.brain.skills.remove(name);
-            return sendJSON(res, 200, result);
-        }
-
-        if (method === 'POST' && pathname === `${API_PREFIX}/brain/search`) {
-            const { query, maxResults } = body;
-            if (!query) return sendError(res, 400, '"query" is required.');
-            try {
-                const results = await byok.brain.sessions.search(query, { maxResults: maxResults || 5 });
-                return sendJSON(res, 200, { results });
-            } catch (e) {
-                return sendError(res, 500, `Search failed: ${e.message}`);
-            }
-        }
-
-        if (method === 'GET' && pathname === `${API_PREFIX}/brain/sessions`) {
-            try {
-                const sessions = byok.brain.sessions.listSessions();
-                return sendJSON(res, 200, { sessions });
-            } catch (e) {
-                return sendJSON(res, 200, { sessions: [], note: 'Session index not initialized' });
             }
         }
 

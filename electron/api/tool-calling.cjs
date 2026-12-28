@@ -12,15 +12,36 @@ When you need to use a tool, respond with ONLY this exact JSON format (nothing e
 - When NOT using a tool, respond with plain text only
 - After receiving a tool result, either call another tool OR give your final text response
 - When the user clearly asks you to do something actionable, do it instead of only describing how
-- CRITICAL: ONLY use the tool names listed below. NEVER invent tools like "google:search", "web_search", "browser:navigate", or any other name. The ONLY tool is "execute".`;
+- CRITICAL: ONLY use the tool names listed below. NEVER invent tools like "google:search", "web_search", "browser:navigate", or any other name.`;
+
+const SYSTEM_ROLES = new Set(['system', 'developer']);
+
+function _text(content) {
+    if (typeof content === 'string') return content;
+    if (content == null) return '';
+    if (Array.isArray(content)) return content.map(p => (p && p.type === 'text' ? p.text : `[${(p && p.type) || 'part'}]`)).join('\n');
+    return JSON.stringify(content);
+}
+
+function _render(m) {
+    if (m.role === 'user') return `[USER]: ${_text(m.content)}`;
+    if (m.role === 'tool') return `[TOOL RESULT ${m.tool_call_id || ''}]: ${_text(m.content)}`;
+    if (m.role === 'assistant') {
+        if (m.tool_calls && m.tool_calls.length > 0) return `[ASSISTANT TOOL CALLS]: ${JSON.stringify(m.tool_calls)}`;
+        if (m.content) return `[ASSISTANT]: ${_text(m.content)}`;
+    }
+    return null;
+}
 
 function buildToolCallingPrompt(body) {
     const { messages = [], tools = [], tool_choice } = body;
     const parts = [];
+    const list = Array.isArray(messages) ? messages.filter(m => m && typeof m === 'object') : [];
+    const toolList = Array.isArray(tools) ? tools : [];
 
-    const sysMsgs = messages.filter(m => m.role === 'system');
+    const sysMsgs = list.filter(m => SYSTEM_ROLES.has(m.role));
     if (sysMsgs.length) {
-        sysMsgs.forEach(m => parts.push(typeof m.content === 'string' ? m.content : JSON.stringify(m.content)));
+        sysMsgs.forEach(m => parts.push(_text(m.content)));
         parts.push('');
     }
 
@@ -28,13 +49,16 @@ function buildToolCallingPrompt(body) {
     parts.push('');
 
     parts.push('=== AVAILABLE TOOLS ===');
-    tools.forEach(t => {
-        const fn = t.function || t;
+    const names = [];
+    toolList.forEach(t => {
+        const fn = (t && (t.function || t)) || {};
+        if (fn.name) names.push(fn.name);
         parts.push(`Tool: ${fn.name}`);
         if (fn.description) parts.push(`  Description: ${fn.description}`);
         if (fn.parameters) parts.push(`  Parameters: ${JSON.stringify(fn.parameters)}`);
         parts.push('');
     });
+    if (names.length) parts.push(`Allowed tool names: ${names.map(n => `"${n}"`).join(', ')}.`);
 
     if (tool_choice === 'none') {
         parts.push('NOTE: Do NOT use any tools. Respond with text only.');
@@ -45,31 +69,60 @@ function buildToolCallingPrompt(body) {
     }
     parts.push('');
 
+    // The web chat already has earlier turns: send the last message or the trailing tool results.
     parts.push('=== CONVERSATION ===');
-    const nonSystem = messages.filter(m => m.role !== 'system');
-    const lastMsg = nonSystem[nonSystem.length - 1];
-
-    if (lastMsg) {
-        if (lastMsg.role === 'user') {
-            const c = typeof lastMsg.content === 'string' ? lastMsg.content :
-                Array.isArray(lastMsg.content) ? lastMsg.content.map(p => p.type === 'text' ? p.text : `[${p.type}]`).join('\n') :
-                    JSON.stringify(lastMsg.content);
-            parts.push(`[USER]: ${c}`);
-        } else if (lastMsg.role === 'tool') {
-            parts.push(`[TOOL RESULT ${lastMsg.tool_call_id || ''}]: ${lastMsg.content}`);
-        } else if (lastMsg.role === 'assistant') {
-            if (lastMsg.tool_calls && lastMsg.tool_calls.length > 0) {
-                parts.push(`[ASSISTANT TOOL CALLS]: ${JSON.stringify(lastMsg.tool_calls)}`);
-            } else if (lastMsg.content) {
-                parts.push(`[ASSISTANT]: ${lastMsg.content}`);
-            }
-        }
+    const nonSystem = list.filter(m => !SYSTEM_ROLES.has(m.role));
+    let first = nonSystem.length - 1;
+    while (first > 0 && nonSystem[first].role === 'tool' && nonSystem[first - 1].role === 'tool') first--;
+    for (const m of nonSystem.slice(Math.max(first, 0))) {
+        const line = _render(m);
+        if (line) parts.push(line);
     }
 
     return parts.join('\n');
 }
 
-function parseToolCallResponse(text) {
+// More text than this around a JSON call means the call is quoted, not meant to run.
+const MAX_WRAPPER_CHARS = 160;
+
+function _normalizeCalls(parsed) {
+    if (!parsed || !Array.isArray(parsed.tool_calls) || parsed.tool_calls.length === 0) return null;
+    return parsed.tool_calls.map((tc, i) => ({
+        id: (tc && tc.id) || `call_${Date.now()}_${i}`,
+        type: 'function',
+        function: {
+            name: (tc && (tc.function?.name || tc.name)) || '',
+            arguments: typeof tc?.function?.arguments === 'string'
+                ? tc.function.arguments
+                : JSON.stringify(tc?.function?.arguments || tc?.arguments || {})
+        }
+    }));
+}
+
+/** The whole reply, its only code block, or a JSON object with a short lead-in/ending. */
+function _candidates(trimmed) {
+    const out = [trimmed];
+    const fence = trimmed.match(/^([\s\S]{0,160}?)```(?:json|JSON)?\s*\n?([\s\S]*?)\n?\s*```\s*([\s\S]{0,160})$/);
+    if (fence && !fence[1].includes('```') && !fence[3].includes('```')) out.push(fence[2].trim());
+    const first = trimmed.indexOf('{');
+    if (first !== -1 && first <= MAX_WRAPPER_CHARS) {
+        const block = extractBalancedJSON(trimmed, first);
+        if (block && trimmed.length - (first + block.length) <= MAX_WRAPPER_CHARS) out.push(block);
+    }
+    return out;
+}
+
+function _parseCandidate(str) {
+    let parsed = tryParse(str);
+    const objectLike = str.startsWith('{') && str.endsWith('}');
+    if (!parsed && objectLike) parsed = tryExtractToolCall(str);
+    if (!parsed && objectLike && str.includes('\\"')) {
+        try { parsed = tryParse(str.replace(/\\"/g, '"').replace(/\\\\/g, '\\')); } catch { }
+    }
+    return parsed;
+}
+
+function parseToolCallResponse(text, allowedNames = null) {
     if (!text || typeof text !== 'string') return { isToolCall: false, toolCalls: null, text: text || '' };
 
     const trimmed = text.trim();
@@ -84,86 +137,22 @@ function parseToolCallResponse(text) {
         return { isToolCall: false, toolCalls: null, text };
     }
 
-    let parsed = tryParse(trimmed);
-
-    if (!parsed) {
-        const fencePatterns = [
-            /```json\s*\n?([\s\S]*?)\n?\s*```/,
-            /```\s*\n?([\s\S]*?)\n?\s*```/,
-        ];
-        for (const pat of fencePatterns) {
-            const m = trimmed.match(pat);
-            if (m) {
-                parsed = tryParse(m[1].trim());
-                if (parsed) break;
-            }
-        }
-    }
-
-    if (!parsed) {
-        const startIdx = trimmed.indexOf('{"tool_calls"');
-        if (startIdx !== -1) {
-            const jsonStr = extractBalancedJSON(trimmed, startIdx);
-            if (jsonStr) parsed = tryParse(jsonStr);
-        }
-    }
-
-    if (!parsed) {
-        for (let i = 0; i < trimmed.length; i++) {
-            if (trimmed[i] === '{') {
-                const jsonStr = extractBalancedJSON(trimmed, i);
-                if (jsonStr && jsonStr.includes('tool_calls')) {
-                    parsed = tryParse(jsonStr);
-                    if (parsed) break;
-                }
-            }
-        }
-    }
-
-    if (!parsed) {
-        parsed = tryExtractToolCall(trimmed);
-    }
-
-    if (!parsed) {
-        try {
-            let unescaped = trimmed.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
-            parsed = tryParse(unescaped);
-        } catch { }
-    }
-
-    if (!parsed) {
-        const jsonBlocks = trimmed.match(/\{[\s\S]*\}/g);
-        if (jsonBlocks) {
-            const sorted = jsonBlocks.sort((a, b) => b.length - a.length);
-            for (const block of sorted) {
-                if (block.includes('tool_calls') || (block.includes('"name"') && block.includes('"arguments"'))) {
-                    parsed = tryParse(block);
-                    if (parsed) break;
-                    const balanced = extractBalancedJSON(block, 0);
-                    if (balanced) {
-                        parsed = tryParse(balanced);
-                        if (parsed) break;
-                    }
-                }
-            }
-        }
-    }
-
-    if (parsed?.tool_calls && Array.isArray(parsed.tool_calls) && parsed.tool_calls.length > 0) {
-        const toolCalls = parsed.tool_calls.map((tc, i) => ({
-            id: tc.id || `call_${Date.now()}_${i}`,
-            type: 'function',
-            function: {
-                name: tc.function?.name || tc.name || 'unknown',
-                arguments: typeof tc.function?.arguments === 'string'
-                    ? tc.function.arguments
-                    : JSON.stringify(tc.function?.arguments || tc.arguments || {})
-            }
-        }));
-        return { isToolCall: true, toolCalls, text: null };
+    const allowed = Array.isArray(allowedNames) && allowedNames.length ? new Set(allowedNames) : null;
+    for (const candidate of _candidates(trimmed)) {
+        const toolCalls = _normalizeCalls(_parseCandidate(candidate));
+        if (!toolCalls) continue;
+        const known = toolCalls.every((tc) => tc.function.name && (!allowed || allowed.has(tc.function.name)));
+        if (known) return { isToolCall: true, toolCalls, text: null };
+        return { isToolCall: false, toolCalls: null, text };
     }
 
     return { isToolCall: false, toolCalls: null, text };
+}
+
+function toolNames(tools) {
+    return (Array.isArray(tools) ? tools : [])
+        .map((t) => (t && (t.function || t) || {}).name)
+        .filter((n) => typeof n === 'string' && n);
 }
 
 function tryParse(str) {
@@ -260,4 +249,4 @@ function formatToolCallResponse(toolCalls, model, timeMs) {
     };
 }
 
-module.exports = { buildToolCallingPrompt, parseToolCallResponse, formatToolCallResponse };
+module.exports = { buildToolCallingPrompt, parseToolCallResponse, formatToolCallResponse, toolNames };

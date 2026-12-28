@@ -7,6 +7,8 @@ const WORKFLOW_STATUS = {
     PENDING: 'pending',
     RUNNING: 'running',
     COMPLETED: 'completed',
+    // Ended by a time or size limit; remaining steps are skipped.
+    STOPPED: 'stopped',
     FAILED: 'failed',
     CANCELLED: 'cancelled',
 };
@@ -20,8 +22,9 @@ const TASK_STATUS = {
 };
 
 class WorkflowEngine {
-    constructor({ smartRouter } = {}) {
+    constructor({ smartRouter, recordMetrics = true } = {}) {
         this.smartRouter = smartRouter;
+        this.recordMetrics = recordMetrics;
         this.activeWorkflows = new Map();
     }
 
@@ -79,7 +82,7 @@ class WorkflowEngine {
                 step.startTime = Date.now();
 
                 try {
-                    let provider = step.provider;
+                    let provider = typeof step.provider === 'string' ? step.provider.toLowerCase().trim() : step.provider;
                     if (!provider || !enabledProviders.has(provider)) {
                         if (this.smartRouter) {
                             const route = this.smartRouter.route(step.task, enabledProviders);
@@ -101,7 +104,7 @@ class WorkflowEngine {
                     step.endTime = Date.now();
                     step.elapsedMs = step.endTime - step.startTime;
 
-                    if (this.smartRouter) {
+                    if (this.smartRouter && this.recordMetrics) {
                         this.smartRouter.recordSuccess(provider, step.elapsedMs);
                     }
 
@@ -122,7 +125,7 @@ class WorkflowEngine {
                     step.error = err.message;
                     step.endTime = Date.now();
 
-                    if (this.smartRouter) {
+                    if (this.smartRouter && this.recordMetrics) {
                         this.smartRouter.recordError(step.provider, err);
                     }
 
@@ -159,7 +162,7 @@ class WorkflowEngine {
                 }
             }
 
-            workflow.status = WORKFLOW_STATUS.COMPLETED;
+            workflow.status = workflow.terminationReason ? WORKFLOW_STATUS.STOPPED : WORKFLOW_STATUS.COMPLETED;
             workflow.endTime = Date.now();
 
             return this._buildResult(workflow, results, previousOutput);

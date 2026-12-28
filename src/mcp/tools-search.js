@@ -3,7 +3,7 @@
 
 // Safe DNS resolver for web scraping.
 import webScraperTools from '../tools/web-scraper.cjs';
-const { _resolveSafe } = webScraperTools;
+const { scrapeUrl } = webScraperTools;
 import ddgSearchTools from '../tools/ddg-search.cjs';
 const { searchDDG, formatResultsMarkdown } = ddgSearchTools;
 
@@ -13,6 +13,7 @@ export function register(server, deps) {
         smartChat, buildMessageWithFiles, readFileContents,
         resolveProvider,
     } = deps;
+    const fileReadingBlocked = deps.fileReadingBlocked || (() => null);
 
 
     const READ_OPEN = Object.freeze({
@@ -43,6 +44,8 @@ export function register(server, deps) {
         },
         annotations: READ_OPEN,
     }, async ({ query, type, language, timeframe, year, files, provider: pn }) => {
+        const blocked = fileReadingBlocked(files);
+        if (blocked) return blocked;
         const p = resolveProvider(pn, 'research');
         if (!p) return toolResponse('No providers available. Enable at least one provider.');
         try {
@@ -74,6 +77,8 @@ export function register(server, deps) {
         },
         annotations: READ_OPEN,
     }, async ({ description, code, files, style, provider: pn }) => {
+        const blocked = fileReadingBlocked(files);
+        if (blocked) return blocked;
         try {
             const p = resolveProvider(pn, 'coding');
             if (!p) return toolResponse('No providers enabled');
@@ -104,66 +109,8 @@ export function register(server, deps) {
         annotations: FETCH,
     }, async ({ url, timeout }) => {
         try {
-            const https = await import('https');
-            const http = await import('http');
-            const { URL: NodeURL } = await import('url');
-
-            const MAX_REDIRECTS = 5;
-            const MAX_SIZE = 5 * 1024 * 1024; // 5MB cap — avoid OOM on huge/binary bodies
-
-            const fetchPage = async (target, depth = 0) => {
-                const { parsed: p, address, family } = await _resolveSafe(target);
-                const client = p.protocol === 'https:' ? https.default : http.default;
-                return await new Promise((resolve, reject) => {
-                    const req = client.request({
-                        host: address, family, servername: p.hostname,
-                        port: p.port || (p.protocol === 'https:' ? 443 : 80),
-                        path: p.pathname + p.search, method: 'GET',
-                        headers: { 'Host': p.host, 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0', 'Accept': 'text/html,*/*' },
-                        timeout: timeout || 15000,
-                    }, (res) => {
-                        if ([301,302,303,307,308].includes(res.statusCode) && res.headers.location) {
-                            res.resume();
-                            if (depth >= MAX_REDIRECTS) return reject(new Error('Blocked: too many redirects'));
-                            const newUrl = res.headers.location.startsWith('http') ? res.headers.location : new NodeURL(res.headers.location, target).href;
-                            return fetchPage(newUrl, depth + 1).then(resolve, reject);
-                        }
-                        const chunks = []; let total = 0;
-                        res.on('data', c => {
-                            total += c.length;
-                            if (total > MAX_SIZE) { req.destroy(); return reject(new Error('Response too large (>5MB)')); }
-                            chunks.push(c);
-                        });
-                        res.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')));
-                    });
-                    req.on('error', e => reject(e));
-                    req.on('timeout', () => { req.destroy(); reject(new Error('Timeout')); });
-                    req.end();
-                });
-            };
-
-            const html = await fetchPage(url);
-            let md = html.replace(/<script[\s\S]*?<\/script>/gi, '').replace(/<style[\s\S]*?<\/style>/gi, '')
-                .replace(/<svg[\s\S]*?<\/svg>/gi, '').replace(/<!--[\s\S]*?-->/g, '');
-            const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
-            const title = titleMatch ? titleMatch[1].trim() : '';
-            md = md.replace(/<h1[^>]*>([\s\S]*?)<\/h1>/gi, '\n# $1\n')
-                .replace(/<h2[^>]*>([\s\S]*?)<\/h2>/gi, '\n## $1\n')
-                .replace(/<h3[^>]*>([\s\S]*?)<\/h3>/gi, '\n### $1\n')
-                .replace(/<(strong|b)[^>]*>([\s\S]*?)<\/\1>/gi, '**$2**')
-                .replace(/<(em|i)[^>]*>([\s\S]*?)<\/\1>/gi, '*$2*')
-                .replace(/<a[^>]*href="([^"]*)"[^>]*>([\s\S]*?)<\/a>/gi, '[$2]($1)')
-                .replace(/<code[^>]*>([\s\S]*?)<\/code>/gi, '`$1`')
-                .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, '- $1\n')
-                .replace(/<br\s*\/?>/gi, '\n').replace(/<p[^>]*>([\s\S]*?)<\/p>/gi, '\n$1\n')
-                .replace(/<hr[^>]*\/?>/gi, '\n---\n').replace(/<[^>]*>/g, '')
-                .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
-                .replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&nbsp;/g, ' ')
-                .replace(/\n{4,}/g, '\n\n\n').trim();
-            let output = '';
-            if (title) output += `# ${title}\n\n`;
-            output += `> Source: ${url}\n\n${md}`;
-            return toolResponse(output);
+            const result = await scrapeUrl(url, { timeout: timeout || 15000 });
+            return toolResponse(result.markdown || `> Source: ${url}\n\n(The page has no readable text.)`);
         } catch (err) { return toolError(err); }
     });
 

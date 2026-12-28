@@ -19,6 +19,15 @@ from pathlib import Path
 
 # Schema Version for DB migrations
 SCHEMA_VERSION = 2
+
+INDEX_SKIP_DIRS = {
+    "node_modules", "__pycache__", "venv", "dist", "build", "out", "target", "vendor", "coverage",
+    "bower_components", "site-packages", "jspm_packages", "Pods", "DerivedData",
+}
+MAX_INDEX_FILES = 20000
+MAX_SCANNED_FILES = 300000
+INDEX_REFRESH_S = 10.0
+INDEX_WAIT_S = 20.0
 SUMMARY_SCHEMA_VERSION = 1
 COMPRESSION_VERSION = "v1"
 
@@ -504,11 +513,12 @@ class RepositoryIndex:
             self.close_thread_connection()
             return
             
-        exclude_dirs = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build", ".next", ".proxima"}
         include_extensions = {".py", ".js", ".ts", ".jsx", ".tsx"}
         
         files_on_disk = set()
         dirty_files = []
+        partial = False
+        scanned = 0
         
         # 1. Walk directory tree
         for root, dirs, filenames in os.walk(self.workspace_path):
@@ -516,12 +526,19 @@ class RepositoryIndex:
                 self.close_thread_connection()
                 return
                 
-            dirs[:] = [d for d in dirs if d not in exclude_dirs]
+            dirs[:] = [d for d in dirs if d not in INDEX_SKIP_DIRS and not d.startswith(".")]
+            scanned += len(filenames)
+            if partial or scanned > MAX_SCANNED_FILES:
+                partial = True
+                break
             
             for fname in filenames:
                 ext = os.path.splitext(fname)[1].lower()
                 if ext not in include_extensions:
                     continue
+                if len(files_on_disk) >= MAX_INDEX_FILES:
+                    partial = True
+                    break
                     
                 full_path = os.path.abspath(os.path.join(root, fname))
                 rel_path = os.path.relpath(full_path, os.path.abspath(self.workspace_path)).replace("\\", "/")
@@ -539,8 +556,9 @@ class RepositoryIndex:
                         
                 dirty_files.append((rel_path, full_path, mtime))
 
-        # 2. Handle deleted files
-        deleted_files = set(existing_db_files.keys()) - files_on_disk
+        self.last_partial = partial
+        # 2. Handle deleted files (full walks only; a capped walk misses files)
+        deleted_files = set() if partial else set(existing_db_files.keys()) - files_on_disk
         if deleted_files:
             with self._db_write_lock:
                 with conn:
@@ -787,9 +805,70 @@ def get_repo_index(path: str = ".") -> RepositoryIndex:
 
     with _REPO_LOCK:
         if project_root not in _REPO_INDEXES:
-            db_path = os.path.join(project_root, ".proxima", "index.db")
-            _REPO_INDEXES[project_root] = RepositoryIndex(db_path, project_root)
+            _REPO_INDEXES[project_root] = RepositoryIndex(_index_db_path(project_root), project_root)
         return _REPO_INDEXES[project_root]
+
+
+def _index_db_path(project_root: str) -> str:
+    """Index location, kept outside the project folder."""
+    base = os.environ.get("PROXIMA_AGENT_INDEX_DIR") or os.path.join(
+        os.path.expanduser("~"), ".proxima-agent", "code-index")
+    name = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.basename(project_root.rstrip("\\/")) or "root")[:40]
+    digest = hashlib.sha1(os.path.normcase(os.path.abspath(project_root)).encode("utf-8")).hexdigest()[:12]
+    return os.path.join(base, f"{name}-{digest}", "index.db")
+
+
+def _too_broad(root: str) -> bool:
+    r = os.path.normcase(os.path.abspath(root))
+    home = os.path.normcase(os.path.abspath(os.path.expanduser("~")))
+    drive_root = os.path.normcase(os.path.splitdrive(os.path.abspath(root))[0] + os.sep)
+    return r in (home, drive_root, os.path.normcase(os.path.abspath(os.sep)))
+
+
+def _refresh(repo: "RepositoryIndex") -> None:
+    try:
+        repo.index_workspace()
+    except Exception as e:
+        logging.warning(f"Code index refresh failed for {repo.workspace_path}: {e}")
+    finally:
+        repo._refreshed_at = time.time()
+        if getattr(repo, "_refresh_thread", None) is threading.current_thread():
+            repo._is_indexing_active = False
+
+
+def ensure_index(path: str = ".", wait: float = INDEX_WAIT_S) -> "RepositoryIndex":
+    """Incrementally updated index; a first build longer than `wait` s continues in the background."""
+    repo = get_repo_index(path)
+    if _too_broad(repo.workspace_path):
+        raise ValueError(
+            f"'{repo.workspace_path}' is a whole drive or home folder, not a project. "
+            "Give the project folder in 'path' (or call set_working_folder first).")
+    with _REPO_LOCK:
+        thread = getattr(repo, "_refresh_thread", None)
+        stale = time.time() - getattr(repo, "_refreshed_at", 0.0) > INDEX_REFRESH_S
+        if (thread is None or not thread.is_alive()) and stale:
+            thread = threading.Thread(target=_refresh, args=(repo,), daemon=True, name="proxima-code-index")
+            repo._refresh_thread = thread
+            thread.start()
+    if thread is not None and thread.is_alive() and wait > 0:
+        thread.join(wait)
+    return repo
+
+
+def index_note(path: str = ".") -> str:
+    """A short warning when answers may be incomplete, else an empty string."""
+    try:
+        repo = get_repo_index(path)
+    except Exception:
+        return ""
+    thread = getattr(repo, "_refresh_thread", None)
+    if thread is not None and thread.is_alive():
+        return ("Note: the code index is still being built, so this answer may be incomplete. "
+                "Ask again in a minute.")
+    if getattr(repo, "last_partial", False):
+        return (f"Note: only the first {MAX_INDEX_FILES:,} source files of this folder are indexed. "
+                "Point 'path' at a smaller project folder for complete answers.")
+    return ""
 
 
 # ── Parser Implementations ────────────────────────────────────────
@@ -821,7 +900,7 @@ def parse_js_file_with_node(full_path: str) -> dict:
         r = subprocess.run(
             ["node", parser_path, full_path, "100000"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=10.0
         )
     except subprocess.TimeoutExpired:
@@ -845,63 +924,117 @@ def parse_js_file_with_node(full_path: str) -> dict:
 
 # ── Repository Intelligence Public APIs ───────────────────────────
 
+_LANG_BY_EXT = {
+    ".py": "Python", ".js": "JavaScript", ".cjs": "JavaScript", ".mjs": "JavaScript", ".jsx": "JavaScript",
+    ".ts": "TypeScript", ".tsx": "TypeScript", ".go": "Go", ".rs": "Rust", ".java": "Java", ".kt": "Kotlin",
+    ".cs": "C#", ".cpp": "C++", ".cc": "C++", ".cxx": "C++", ".c": "C", ".h": "C/C++", ".hpp": "C++",
+    ".rb": "Ruby", ".php": "PHP", ".swift": "Swift", ".dart": "Dart", ".scala": "Scala", ".lua": "Lua",
+    ".r": "R", ".sh": "Shell", ".ps1": "PowerShell", ".vue": "Vue", ".svelte": "Svelte",
+}
+_JS_FRAMEWORKS = (("next", "nextjs"), ("nuxt", "nuxt"), ("@angular/core", "angular"), ("svelte", "svelte"),
+                  ("vue", "vue"), ("react", "react"), ("electron", "electron"), ("@nestjs/core", "nestjs"),
+                  ("express", "express"), ("fastify", "fastify"), ("koa", "koa"))
+_JS_TESTS = (("vitest", "vitest"), ("jest", "jest"), ("mocha", "mocha"), ("ava", "ava"),
+             ("@playwright/test", "playwright"), ("cypress", "cypress"))
+_PY_FRAMEWORKS = (("django", "django"), ("fastapi", "fastapi"), ("flask", "flask"), ("streamlit", "streamlit"),
+                  ("starlette", "starlette"), ("tornado", "tornado"), ("aiohttp", "aiohttp"))
+
+
+def _language_counts(root: Path, limit: int = 5000) -> dict:
+    counts, seen = {}, 0
+    for dirpath, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in INDEX_SKIP_DIRS and not d.startswith(".")]
+        for fname in files:
+            lang = _LANG_BY_EXT.get(os.path.splitext(fname)[1].lower())
+            if lang:
+                counts[lang] = counts.get(lang, 0) + 1
+            seen += 1
+            if seen >= limit:
+                return counts
+    return counts
+
+
+def _read_small(path: Path, limit: int = 200_000) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return ""
+
+
 def analyze_project(path: str = ".") -> dict:
+    """Main language, framework, build tool, test runner and entry points (None if unknown)."""
     root = Path(path).resolve()
+    counts = _language_counts(root)
+    ranked = sorted(counts.items(), key=lambda kv: -kv[1])
     info = {
-        "language": "unknown",
-        "framework": "unknown",
-        "build": "unknown",
-        "tests": "unknown",
-        "entrypoints": []
+        "language": ranked[0][0] if ranked else None,
+        "languages": dict(ranked[:6]),
+        "framework": None,
+        "build": None,
+        "tests": None,
+        "entrypoints": [],
     }
-    
-    if (root / "package.json").exists():
-        info["language"] = "javascript/typescript"
+
+    pkg = root / "package.json"
+    if pkg.exists():
         try:
-            with open(root / "package.json", "r", encoding="utf-8") as f:
-                data = json.load(f)
-            deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
-            
-            if (root / "pnpm-workspace.yaml").exists() or (root / "pnpm-lock.yaml").exists():
-                info["build"] = "pnpm"
-            elif (root / "yarn.lock").exists():
-                info["build"] = "yarn"
-            else:
-                info["build"] = "npm"
-                
-            if "next" in deps:
-                info["framework"] = "nextjs"
-            elif "react" in deps:
-                info["framework"] = "react"
-            elif "express" in deps:
-                info["framework"] = "express"
-                
-            if "vitest" in deps:
-                info["tests"] = "vitest"
-            elif "jest" in deps:
-                info["tests"] = "jest"
-            else:
-                info["tests"] = "node (native)"
-        except Exception:
-            pass
-            
-    elif (root / "pyproject.toml").exists() or (root / "requirements.txt").exists():
-        info["language"] = "python"
-        info["build"] = "pip/poetry"
-        info["tests"] = "pytest"
-        if (root / "manage.py").exists():
-            info["framework"] = "django"
-            info["entrypoints"].append("manage.py")
+            data = json.loads(_read_small(pkg) or "{}")
+        except ValueError:
+            data = {}
+        deps = {**data.get("dependencies", {}), **data.get("devDependencies", {})}
+        if not ranked or ranked[0][0] not in ("JavaScript", "TypeScript"):
+            info["language"] = "TypeScript" if "typescript" in deps or (root / "tsconfig.json").exists() else "JavaScript"
+        if (root / "pnpm-lock.yaml").exists() or (root / "pnpm-workspace.yaml").exists():
+            info["build"] = "pnpm"
+        elif (root / "yarn.lock").exists():
+            info["build"] = "yarn"
+        elif (root / "bun.lockb").exists() or (root / "bun.lock").exists():
+            info["build"] = "bun"
         else:
-            info["framework"] = "fastapi/flask"
-            if (root / "main.py").exists():
-                info["entrypoints"].append("main.py")
-                
-    elif (root / "Cargo.toml").exists():
-        info["language"] = "rust"
-        info["build"] = "cargo"
-        info["tests"] = "cargo test"
-        
+            info["build"] = "npm"
+        info["framework"] = next((name for dep, name in _JS_FRAMEWORKS if dep in deps), None)
+        test_script = str((data.get("scripts") or {}).get("test", ""))
+        info["tests"] = next((name for dep, name in _JS_TESTS if dep in deps), None) or (
+            "node --test" if "node --test" in test_script else (test_script or None))
+        main = data.get("main")
+        if isinstance(main, str):
+            info["entrypoints"].append(main)
+        bins = data.get("bin")
+        if isinstance(bins, str):
+            info["entrypoints"].append(bins)
+        elif isinstance(bins, dict):
+            info["entrypoints"].extend(str(v) for v in bins.values())
+
+    py_meta = "".join(_read_small(root / f) for f in ("pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile"))
+    if py_meta:
+        if not pkg.exists():
+            info["language"] = "Python"
+            info["build"] = ("poetry" if "[tool.poetry]" in py_meta else
+                             "uv" if (root / "uv.lock").exists() else
+                             "pipenv" if (root / "Pipfile").exists() else "pip")
+        lower = py_meta.lower()
+        info["framework"] = info["framework"] or next(
+            (name for dep, name in _PY_FRAMEWORKS if re.search(rf"(?<![\w-]){re.escape(dep)}(?![\w-])", lower)), None)
+        if not info["tests"]:
+            info["tests"] = "pytest" if "pytest" in lower or (root / "pytest.ini").exists() or (root / "conftest.py").exists() else (
+                "unittest" if (root / "tests").is_dir() else None)
+        for entry in ("manage.py", "main.py", "app.py", "__main__.py"):
+            if (root / entry).exists():
+                info["entrypoints"].append(entry)
+
+    if (root / "Cargo.toml").exists():
+        info.update(language="Rust", build="cargo", tests="cargo test")
+        if (root / "src" / "main.rs").exists():
+            info["entrypoints"].append("src/main.rs")
+    elif (root / "go.mod").exists():
+        info.update(language="Go", build="go", tests="go test")
+    elif (root / "pom.xml").exists():
+        info.update(language=info["language"] or "Java", build="maven", tests="mvn test")
+    elif (root / "build.gradle").exists() or (root / "build.gradle.kts").exists():
+        info.update(language=info["language"] or "Java/Kotlin", build="gradle", tests="gradle test")
+
+    info["entrypoints"] = list(dict.fromkeys(info["entrypoints"]))
     return info
 
 
@@ -963,7 +1096,7 @@ def repo_health(path: str = ".") -> dict:
 
 
 def find_definition(symbol: str, path: str = ".") -> str:
-    repo = get_repo_index(path)
+    repo = ensure_index(path)
     conn = repo.get_db_connection()
     try:
         cur = conn.cursor()
@@ -993,7 +1126,7 @@ def find_definition(symbol: str, path: str = ".") -> str:
 
 def find_references(symbol: str, path: str = ".") -> str:
     """Find references matching target symbol semantically."""
-    repo = get_repo_index(path)
+    repo = ensure_index(path)
     conn = repo.get_db_connection()
     
     # 1. Fetch defining FQNs and parent packages
@@ -1033,6 +1166,7 @@ def find_references(symbol: str, path: str = ".") -> str:
             return f"No references found for '{symbol}'."
             
         valid_refs = []
+        def_files = _defining_files(cur, symbol)
         for rname, rfqn, line, col, kind, fpath, fid in rows:
             # Semantic filter: check if this file defines or imports the target symbol FQN
             is_valid = False
@@ -1049,21 +1183,24 @@ def find_references(symbol: str, path: str = ".") -> str:
                 cur.execute("SELECT module_path FROM imports WHERE file_id = ? AND symbol_name = ?;", (fid, rname))
                 for imp_row in cur.fetchall():
                     imp_module = imp_row[0]
-                    # Check if imported module path matches any defining module or FQN
-                    if imp_module in defining_modules or any(fqn.startswith(imp_module) for fqn in defining_fqns):
+                    if (imp_module in defining_modules or any(fqn.startswith(imp_module) for fqn in defining_fqns)
+                            or _import_refers_to(imp_module, def_files)):
                         is_valid = True
                         break
                         
             # Check 3: If no imports or declarations are found in python/JS, we allow it as a low-confidence reference
+            name_only = False
             if not is_valid:
                 # If there are no other symbols with the same name, or we fall back
                 cur.execute("SELECT COUNT(*) FROM symbols WHERE name = ?;", (rname,))
                 if cur.fetchone()[0] <= 1:
                     is_valid = True  # single globally unique name matches
-            
+                    name_only = True
+
             if is_valid:
                 valid_refs.append(
                     f"  - {fpath}:{line}:{col} | Kind: {kind}"
+                    + (" | same name only (may be something else)" if name_only else "")
                 )
                 
         if not valid_refs:
@@ -1075,7 +1212,7 @@ def find_references(symbol: str, path: str = ".") -> str:
 
 
 def get_impacted_files(file_path: str, path: str = ".") -> list:
-    repo = get_repo_index(path)
+    repo = ensure_index(path)
     conn = repo.get_db_connection()
     try:
         cur = conn.cursor()
@@ -1119,7 +1256,7 @@ def get_impacted_files(file_path: str, path: str = ".") -> list:
 
 
 def get_impacted_tests(file_path: str, path: str = ".") -> list:
-    repo = get_repo_index(path)
+    repo = ensure_index(path)
     conn = repo.get_db_connection()
     
     # 1. Resolve impacted dependents
@@ -1153,8 +1290,42 @@ def get_impacted_tests(file_path: str, path: str = ".") -> list:
     except Exception:
         return []
 
+def _module_names(file_path: str) -> set:
+    """Import names for a file: pkg/sub/mod.py -> pkg.sub.mod, sub.mod, mod (dotted or slashed)."""
+    rel = file_path.replace("\\", "/")
+    stem = re.sub(r"\.(py|pyi|js|jsx|mjs|cjs|ts|tsx)$", "", rel)
+    if stem.endswith("/__init__") or stem.endswith("/index"):
+        stem = stem.rsplit("/", 1)[0]
+    parts = [p for p in stem.split("/") if p]
+    names = set()
+    for i in range(len(parts)):
+        tail = parts[i:]
+        names.add(".".join(tail))
+        names.add("/".join(tail))
+    return names
+
+
+def _import_refers_to(imp_module: str, defining_files: set) -> bool:
+    """True when an import's module path points at one of the defining files."""
+    mod = (imp_module or "").replace("\\", "/").strip()
+    mod = re.sub(r"^(\./|\.\./)+", "", mod).lstrip(".")
+    mod = re.sub(r"\.(py|js|jsx|mjs|cjs|ts|tsx)$", "", mod)
+    if not mod:
+        return False
+    return any(mod in _module_names(f) for f in defining_files)
+
+
+def _defining_files(cur, symbol: str) -> set:
+    try:
+        cur.execute("""SELECT DISTINCT f.path FROM symbols s JOIN files f ON s.file_id = f.id
+                       WHERE s.name = ? OR s.fully_qualified_name = ?;""", (symbol, symbol))
+        return {row[0] for row in cur.fetchall()}
+    except Exception:
+        return set()
+
+
 def find_callers(symbol: str, path: str = ".") -> list:
-    repo = get_repo_index(path)
+    repo = ensure_index(path)
     conn = repo.get_db_connection()
     callers = []
     
@@ -1249,27 +1420,32 @@ def find_callers(symbol: str, path: str = ".") -> list:
         """
         cur.execute(query_calls, list(defining_names))
         rows = cur.fetchall()
+        def_files = _defining_files(cur, symbol)
         for rname, rfqn, line, col, kind, fpath, fid in rows:
             is_valid = False
+            confidence = "certain"
             cur.execute("SELECT id FROM symbols WHERE file_id = ? AND fully_qualified_name IN ({});".format(
                 ",".join("?" for _ in defining_fqns)
             ), [fid] + list(defining_fqns))
             if cur.fetchone():
                 is_valid = True
-                
+
             if not is_valid:
                 cur.execute("SELECT module_path FROM imports WHERE file_id = ? AND symbol_name = ?;", (fid, rname))
                 for imp_row in cur.fetchall():
                     imp_module = imp_row[0]
-                    if imp_module in defining_modules or any(fqn.startswith(imp_module) for fqn in defining_fqns):
+                    if (imp_module in defining_modules or any(fqn.startswith(imp_module) for fqn in defining_fqns)
+                            or _import_refers_to(imp_module, def_files)):
                         is_valid = True
                         break
-                        
+
             if not is_valid:
+                # Unconfirmed same-name reference: listed as a possible caller only.
                 cur.execute("SELECT COUNT(*) FROM symbols WHERE name = ?;", (rname,))
                 if cur.fetchone()[0] <= 1:
                     is_valid = True
-                    
+                    confidence = "possible"
+
             if is_valid:
                 context = ""
                 full_abs_path = os.path.abspath(os.path.join(repo.workspace_path, fpath))
@@ -1286,7 +1462,9 @@ def find_callers(symbol: str, path: str = ".") -> list:
                     "line": line,
                     "column": col,
                     "context": context,
-                    "kind": "call"
+                    "kind": "call",
+                    "ref_kind": kind,
+                    "confidence": confidence,
                 })
                 
         seen = set()
@@ -1304,7 +1482,7 @@ def find_callers(symbol: str, path: str = ".") -> list:
         return []
 
 def find_implementations(symbol: str, path: str = ".") -> list:
-    repo = get_repo_index(path)
+    repo = ensure_index(path)
     conn = repo.get_db_connection()
     
     defining_fqns = set()
@@ -1374,16 +1552,33 @@ def locate_definition_column(line_content: str, symbol_name: str, symbol_type: s
             return m_idx
     return matches[0]
 
-def rename_symbol(old_fqn: str, new_name: str, path: str = ".", dry_run: bool = True) -> dict:
-    repo = get_repo_index(path)
+_JS_LIKE = (".js", ".mjs", ".cjs", ".jsx")
+
+
+def _receiver_before(line: str, col: int) -> str:
+    """The expression in front of `.name` at `col` ('self', 'cls', 'Foo', 'super()', 'obj'...)."""
+    head = line[:col].rstrip()
+    if not head.endswith("."):
+        return ""
+    head = head[:-1].rstrip()
+    m = re.search(r"(super\(\s*\)|[A-Za-z_$][\w$]*)$", head)
+    return m.group(1) if m else head[-20:]
+
+
+def rename_symbol(old_fqn: str, new_name: str, path: str = ".", dry_run: bool = True, file: str = None) -> dict:
+    """Renames a symbol where it certainly refers to it; same-name matches are only listed."""
+    from . import file_ops
+
+    if not re.fullmatch(r"[A-Za-z_$][\w$]*", new_name or ""):
+        return {"status": "error", "message": f"'{new_name}' is not a valid name."}
+    repo = ensure_index(path)
     conn = repo.get_db_connection()
-    import tempfile
-    
+
     definitions = []
     try:
         cur = conn.cursor()
         cur.execute(
-            """SELECT s.name, s.type, s.start_line, f.path, f.id
+            """SELECT s.name, s.type, s.start_line, f.path, f.id, s.end_line
             FROM symbols s JOIN files f ON s.file_id = f.id
             WHERE s.fully_qualified_name = ?;""",
             (old_fqn,)
@@ -1391,155 +1586,181 @@ def rename_symbol(old_fqn: str, new_name: str, path: str = ".", dry_run: bool = 
         definitions = cur.fetchall()
     except Exception:
         pass
-        
+
     if not definitions:
         return {"status": "error", "message": f"Symbol '{old_fqn}' not found in index."}
-        
+    if file:
+        want = file.replace("\\", "/").lstrip("/")
+        definitions = [d for d in definitions if d[3].replace("\\", "/") == want or d[3].replace("\\", "/").endswith("/" + want)]
+        if not definitions:
+            return {"status": "error", "message": f"'{old_fqn}' is not defined in {file}."}
+    def_files = sorted({d[3] for d in definitions})
+    if len(def_files) > 1:
+        return {"status": "error", "message": (
+            f"'{old_fqn}' is defined in {len(def_files)} files ({', '.join(def_files[:6])}). "
+            "These are separate symbols; give file= to say which one to rename.")}
+
     target_name = definitions[0][0]
-    
+    if new_name == target_name:
+        return {"status": "error", "message": "The new name is the same as the old one."}
+    def_file = def_files[0]
+    parts = old_fqn.split(".")
+    owner_class = None
+    owner_range = None
+    if len(parts) > 1:
+        try:
+            cur.execute("""SELECT s.name, s.start_line, s.end_line FROM symbols s JOIN files f ON s.file_id = f.id
+                           WHERE s.fully_qualified_name = ? AND f.path = ? AND s.type = 'class';""",
+                        (".".join(parts[:-1]), def_file))
+            row = cur.fetchone()
+            if row:
+                owner_class, owner_range = row[0], (row[1], row[2])
+        except Exception:
+            pass
+
     usages = []
     try:
         usages = find_callers(old_fqn, path)
     except Exception as e:
         logging.warning(f"Error resolving usages for rename: {e}")
-        
-    file_edits = {}
-    
-    for rname, rtype, line, fpath, fid in definitions:
-        if fpath not in file_edits:
-            file_edits[fpath] = set()
-        file_edits[fpath].add((line, -1, rtype, "def"))
-        
+
+    file_edits: dict = {}
+    skipped = []
+    for rname, rtype, line, fpath, fid, end_line in definitions:
+        file_edits.setdefault(fpath, set()).add((line, -1, rtype, "def"))
+
     for u in usages:
+        if u.get("confidence", "certain") != "certain":
+            skipped.append(f"{u['file']}:{u['line']}  {u.get('context', '')}")
+            continue
         if u["kind"] in ("call", "import", "inherit"):
-            fpath = u["file"]
-            if fpath not in file_edits:
-                file_edits[fpath] = set()
-            file_edits[fpath].add((u["line"], u["column"], u["kind"], "usage"))
-            
-    modified_contents = {}
-    original_contents = {}   # LF-normalized — used for editing and dry-run diff
-    original_raw = {}        # exact original bytes — used for rollback
-    file_endings = {}        # per-file dominant line ending to restore on write
-    
+            file_edits.setdefault(u["file"], set()).add((u["line"], u["column"], u["kind"], u.get("ref_kind") or "usage"))
+
+    modified = {}
+    loaded = {}
+    previews = {}
+
     try:
         for rel_path, edits in file_edits.items():
             abs_path = os.path.abspath(os.path.join(repo.workspace_path, rel_path))
             if not os.path.exists(abs_path):
                 continue
-                
-            # Read exact bytes and detect line endings to preserve formatting on Windows.
-            with open(abs_path, "r", encoding="utf-8", errors="replace", newline="") as f:
-                raw = f.read()
-
-            file_endings[abs_path] = _detect_line_ending(raw)
-            original_raw[abs_path] = raw
-            content = raw.replace("\r\n", "\n").replace("\r", "\n")
-            original_contents[abs_path] = content
+            info = file_ops._load(abs_path)
+            loaded[abs_path] = info
+            content = info.text
             lines = content.splitlines(keepends=True)
-            
-            resolved_edits = []
-            for edit in edits:
-                line_idx, col_idx, rtype_or_kind, category = edit
-                if 1 <= line_idx <= len(lines):
-                    line_content = lines[line_idx - 1]
-                    if category == "def":
-                        col_idx = locate_definition_column(line_content, target_name, rtype_or_kind)
-                    elif category == "usage" and rtype_or_kind in ("import", "inherit"):
-                        match = re.search(r'\b' + re.escape(target_name) + r'\b', line_content)
-                        col_idx = match.start() if match else -1
-                    else: # category == "usage" and rtype_or_kind == "call"
-                        # col_idx is already correct
-                        pass
-                        
-                    if col_idx >= 0:
-                        resolved_edits.append((line_idx, col_idx, len(target_name), new_name))
-                        
-            resolved_edits.sort(key=lambda x: (-x[0], -x[1]))
-            
-            for line_idx, col_idx, length, replace_text in resolved_edits:
-                if 1 <= line_idx <= len(lines):
-                    line_str = lines[line_idx - 1]
-                    # Safety guard: only rewrite if target matches to avoid corrupting mismatched columns.
-                    if 0 <= col_idx and line_str[col_idx:col_idx + length] == target_name:
-                        new_line = line_str[:col_idx] + replace_text + line_str[col_idx + length:]
-                        lines[line_idx - 1] = new_line
-                        
+
+            positions = set()
+            for line_idx, col_idx, kind, ref_kind in edits:
+                if not (1 <= line_idx <= len(lines)):
+                    continue
+                line_content = lines[line_idx - 1]
+                if ref_kind == "def":
+                    col_idx = locate_definition_column(line_content, target_name, kind)
+                elif kind in ("import", "inherit"):
+                    match = re.search(r'\b' + re.escape(target_name) + r'\b', line_content)
+                    col_idx = match.start() if match else -1
+                elif ref_kind == "attribute":
+                    # obj.name counts only for self/cls inside the class, the class itself or super().
+                    receiver = _receiver_before(line_content, col_idx)
+                    inside_owner = (rel_path == def_file and owner_range is not None
+                                    and owner_range[0] <= line_idx <= owner_range[1])
+                    ok = (receiver in ("self", "cls", "this") and inside_owner) or \
+                         (owner_class is not None and receiver == owner_class) or \
+                         (receiver.startswith("super(") and inside_owner) or \
+                         (owner_class is None and receiver == "")
+                    if not ok:
+                        skipped.append(f"{rel_path}:{line_idx}  {line_content.strip()}")
+                        continue
+                elif ref_kind == "name" and owner_class is not None:
+                    # A bare name cannot refer to a method.
+                    continue
+                if col_idx is None or col_idx < 0:
+                    continue
+                if line_content[col_idx:col_idx + len(target_name)] != target_name:
+                    continue
+                positions.add((line_idx, col_idx))
+
+            if not positions:
+                continue
+            changed_lines = {}
+            # Right to left, each position once: a spot may be both a usage and an import.
+            for line_idx, col_idx in sorted(positions, key=lambda x: (-x[0], -x[1])):
+                line_str = lines[line_idx - 1]
+                changed_lines.setdefault(line_idx, line_str.rstrip("\n"))
+                lines[line_idx - 1] = line_str[:col_idx] + new_name + line_str[col_idx + len(target_name):]
             modified_content = "".join(lines)
-            
+
             try:
                 if abs_path.endswith(".py"):
                     ast.parse(modified_content)
-                else:
+                elif abs_path.endswith(_JS_LIKE):
+                    import tempfile
                     with tempfile.NamedTemporaryFile(suffix=".js", delete=False) as tmp_file:
                         tmp_file.write(modified_content.encode("utf-8"))
                         tmp_name = tmp_file.name
                     try:
                         parse_js_file_with_node(tmp_name)
                     finally:
-                        try: os.remove(tmp_name)
-                        except OSError: pass
+                        try:
+                            os.remove(tmp_name)
+                        except OSError:
+                            pass
             except Exception as e:
-                return {
-                    "status": "error",
-                    "message": f"Syntax verification failed for '{rel_path}': {e}"
-                }
-                
-            modified_contents[abs_path] = modified_content
-            
+                return {"status": "error",
+                        "message": f"The rename would break '{rel_path}' ({e}). Nothing was changed."}
+
+            modified[abs_path] = modified_content
+            new_lines = modified_content.splitlines()
+            previews[os.path.relpath(abs_path, repo.workspace_path).replace("\\", "/")] = [
+                f"{n}: {old.strip()}  →  {new_lines[n - 1].strip()}" for n, old in sorted(changed_lines.items())
+                if n - 1 < len(new_lines)
+            ]
+
+        result_extra = {}
+        if skipped:
+            result_extra["not_changed"] = {
+                "note": "These only share the name, so they were left alone. Check them; "
+                        "change any that do refer to this symbol with edit_file.",
+                "places": sorted(set(skipped))[:50],
+            }
+
         if dry_run:
-            changes = {}
-            for abs_path, new_content in modified_contents.items():
-                rel = os.path.relpath(abs_path, repo.workspace_path).replace("\\", "/")
-                changes[rel] = len(new_content) - len(original_contents[abs_path])
             return {
                 "status": "success",
-                "message": "Dry run succeeded. AST verification passed.",
-                "changes": changes
+                "message": f"Preview: {sum(len(v) for v in previews.values())} line(s) in "
+                           f"{len(previews)} file(s) would change. Syntax check passed.",
+                "changes": previews,
+                **result_extra,
             }
-            
-        written_backups = {}
-        temp_files = []
+
+        written = []
         try:
-            # 1. Write edits to temporary files first to prevent half-written/partial file states
-            for abs_path, new_content in modified_contents.items():
-                dir_name = os.path.dirname(abs_path)
-                # Restore original line ending; newline="" disables default translation.
-                out_content = (new_content.replace("\n", "\r\n")
-                               if file_endings.get(abs_path) == "\r\n" else new_content)
-                with tempfile.NamedTemporaryFile(mode="w", dir=dir_name, suffix=".tmp", encoding="utf-8", newline="", delete=False) as tf:
-                    tf.write(out_content)
-                    temp_path = tf.name
-                temp_files.append((abs_path, temp_path))
-                
-            # 2. Swap files atomically
-            for abs_path, temp_path in temp_files:
-                written_backups[abs_path] = original_raw[abs_path]
-                os.replace(temp_path, abs_path)
+            for abs_path, new_content in modified.items():
+                with file_ops._file_lock(abs_path):
+                    with open(abs_path, "rb") as f:
+                        original_bytes = f.read()
+                    file_ops._save(abs_path, loaded[abs_path], new_content)
+                written.append((abs_path, original_bytes))
         except Exception as e:
-            # Clean up temporary files on failure
-            for _, temp_path in temp_files:
-                if os.path.exists(temp_path):
-                    try:
-                        os.remove(temp_path)
-                    except OSError:
-                        pass
-            # Rollback already replaced files to their EXACT original bytes
-            # (newline="" → no translation, so endings are restored verbatim).
-            for abs_path, orig_content in written_backups.items():
+            for abs_path, original_bytes in written:
                 try:
-                    with open(abs_path, "w", encoding="utf-8", newline="") as f:
-                        f.write(orig_content)
+                    file_ops._atomic_write(abs_path, original_bytes)
                 except Exception:
                     pass
-            raise e
-            
-        repo.index_workspace()
-        
+            return {"status": "error", "message": f"Rename failed, so every file was put back: {e}"}
+
+        try:
+            repo.index_workspace()
+        except Exception:
+            pass
+
         return {
             "status": "success",
-            "message": f"Symbol successfully renamed to '{new_name}'.",
-            "renamed_files": [os.path.relpath(p, repo.workspace_path).replace("\\", "/") for p in modified_contents.keys()]
+            "message": f"Renamed '{target_name}' to '{new_name}'.",
+            "renamed_files": sorted(previews.keys()),
+            "changes": previews,
+            **result_extra,
         }
     except Exception as e:
         return {"status": "error", "message": f"Rename failed during execution: {e}"}
@@ -1653,7 +1874,7 @@ def generate_hierarchical_summaries(path: str = ".") -> dict:
         return {"status": "error", "message": f"Summaries generation failed: {e}"}
 
 def compress_context(seed_files: list, path: str = ".", max_tokens: int = 100000) -> str:
-    repo = get_repo_index(path)
+    repo = ensure_index(path)
     conn = repo.get_db_connection()
     
     seed_paths = [sf.replace("\\", "/").lstrip("./").lstrip("../") for sf in seed_files]
@@ -1808,180 +2029,154 @@ def _eval_test_run(res) -> tuple:
     return passed, failures
 
 
-def autonomous_repair_loop(file_path: str, edit_instruction: str, test_command: str, path: str = ".", max_iterations: int = 3) -> dict:
-    repo = get_repo_index(path)
-    abs_file_path = os.path.abspath(os.path.join(repo.workspace_path, file_path.replace("\\", "/").lstrip("./").lstrip("../")))
-    import tempfile
-    
-    if not os.path.exists(abs_file_path):
-        return {"fixed": False, "confidence": 0.0, "tests_passed": 0, "lint_errors": 0, "iterations": 0, "error": "File not found."}
-        
+def _syntax_problem(path: str, content: str):
+    """Short syntax-error description, or None (also for unsupported languages)."""
+    low = path.lower()
     try:
-        with open(abs_file_path, "r", encoding="utf-8", errors="replace", newline="") as f:
-            raw = f.read()
-        ending = _detect_line_ending(raw)
-        original_content = raw.replace("\r\n", "\n").replace("\r", "\n")
-    except Exception as e:
-        return {"fixed": False, "confidence": 0.0, "tests_passed": 0, "lint_errors": 0, "iterations": 0, "error": f"Failed to read file: {e}"}
-
-    def _write_repaired(content: str) -> None:
-        out = content.replace("\n", "\r\n") if ending == "\r\n" else content
-        with open(abs_file_path, "w", encoding="utf-8", newline="") as f:
-            f.write(out)
-        
-    # Calculate baseline score of original content
-    baseline_syntax_errors = 0
-    try:
-        if abs_file_path.endswith(".py"):
-            ast.parse(original_content)
-        else:
+        if low.endswith(".py"):
+            compile(content, path, "exec")
+        elif low.endswith(".json"):
+            json.loads(content)
+        elif low.endswith((".js", ".mjs", ".cjs", ".jsx")):
+            import tempfile
             with tempfile.NamedTemporaryFile(suffix=".js", delete=False) as tmp_file:
-                tmp_file.write(original_content.encode("utf-8"))
+                tmp_file.write(content.encode("utf-8"))
                 tmp_name = tmp_file.name
             try:
                 parse_js_file_with_node(tmp_name)
+            except FileNotFoundError:
+                return None  # Node.js is not installed
             finally:
-                try: os.remove(tmp_name)
-                except OSError: pass
-    except Exception:
-        baseline_syntax_errors = 1
-        
-    baseline_tests = 0
-    baseline_lint = 0
-    if test_command:
-        try:
-            res = subprocess.run(
-                test_command,
-                shell=True,
-                cwd=repo.workspace_path,
-                capture_output=True,
-                text=True,
-                timeout=30.0
-            )
-            baseline_tests, baseline_lint = _eval_test_run(res)
-        except Exception:
-            pass
-            
-    best_score = baseline_tests - baseline_lint - 1000 * baseline_syntax_errors
-    best_content = original_content
-    last_run_metrics = {
-        "tests_passed": baseline_tests,
-        "lint_errors": baseline_lint,
-        "syntax_errors": baseline_syntax_errors
-    }
-    # Metrics for best_content (what is actually left on disk after the loop).
-    best_metrics = dict(last_run_metrics)
-    current_content = original_content
-    current_iteration = 0
-    
-    for i in range(1, max_iterations + 1):
-        current_iteration = i
-        modified_content = current_content
-        if "<<<old<<<" in edit_instruction and "===new===" in edit_instruction:
-            try:
-                parts = edit_instruction.split("<<<old<<<")
-                for part in parts[1:]:
-                    sub_parts = part.split("===new===")
-                    # Normalize patch text to LF to match LF-normalized file content.
-                    old_text = sub_parts[0].replace("\r\n", "\n").replace("\r", "\n")
-                    new_text = (sub_parts[1].split(">>>end>>>")[0]
-                                .replace("\r\n", "\n").replace("\r", "\n"))
-                    modified_content = modified_content.replace(old_text, new_text)
-            except Exception:
-                pass
-        else:
-            # No markers: refuse instead of overwriting entire file.
-            try:
-                _write_repaired(original_content)  # ensure file is left untouched
-            except Exception:
-                pass
-            return {
-                "fixed": False, "confidence": 0.0,
-                "tests_passed": baseline_tests, "lint_errors": baseline_lint,
-                "iterations": i,
-                "error": (
-                    "edit_instruction must contain '<<<old<<< ... ===new=== ... >>>end>>>' "
-                    "markers. Refusing to overwrite the whole file with the raw instruction."
-                ),
-            }
-                
-        try:
-            _write_repaired(modified_content)
-        except Exception as e:
-            try:
-                _write_repaired(original_content)
-            except Exception:
-                pass
-            return {"fixed": False, "confidence": 0.0, "tests_passed": 0, "lint_errors": 0, "iterations": i, "error": f"Failed to write edits: {e}"}
-            
-        syntax_errors = 0
-        try:
-            if abs_file_path.endswith(".py"):
-                ast.parse(modified_content)
-            else:
-                with tempfile.NamedTemporaryFile(suffix=".js", delete=False) as tmp_file:
-                    tmp_file.write(modified_content.encode("utf-8"))
-                    tmp_name = tmp_file.name
                 try:
-                    parse_js_file_with_node(tmp_name)
-                finally:
-                    try: os.remove(tmp_name)
-                    except OSError: pass
-        except Exception:
-            syntax_errors = 1
-            
-        tests_passed = 0
-        lint_errors = 0
-        
+                    os.remove(tmp_name)
+                except OSError:
+                    pass
+    except (SyntaxError, ValueError) as e:
+        return str(e)[:300] or type(e).__name__
+    except Exception:
+        return None
+    return None
+
+
+def _parse_edit_markers(edit_instruction: str) -> list:
+    pairs = []
+    for part in edit_instruction.split("<<<old<<<")[1:]:
+        if "===new===" not in part:
+            continue
+        old, rest = part.split("===new===", 1)
+        new = rest.split(">>>end>>>", 1)[0]
+        pairs.append((old.replace("\r\n", "\n").replace("\r", "\n"), new.replace("\r\n", "\n").replace("\r", "\n")))
+    return pairs
+
+
+def autonomous_repair_loop(file_path: str, edit_instruction: str, test_command: str, path: str = ".",
+                           max_iterations: int = 1, run_tests=None, timeout: float = 300) -> dict:
+    """Applies '<<<old<<< ... ===new=== ... >>>end>>>' edits; keeps them unless the tests get worse."""
+    from . import file_ops
+    from ..system import proc_tree
+
+    root = os.path.abspath(path or ".")
+    abs_file_path = os.path.abspath(file_path if os.path.isabs(file_path) else os.path.join(root, file_path))
+    base = {"fixed": False, "changed": False, "kept": False, "file": abs_file_path,
+            "tests_passed": 0, "lint_errors": 0, "iterations": 0}
+
+    if not os.path.isfile(abs_file_path):
+        return {**base, "error": f"File not found: {abs_file_path}"}
+    pairs = _parse_edit_markers(edit_instruction or "")
+    if not pairs:
+        return {**base, "error": ("edit_instruction must contain '<<<old<<< ... ===new=== ... >>>end>>>' "
+                                  "markers. Nothing was changed.")}
+
+    if run_tests is None:
+        def run_tests(command):
+            shell_cmd = command if os.name != "nt" else (
+                f'"{os.environ.get("COMSPEC") or "cmd.exe"}" /d /s /c "{command}"')
+            args = shell_cmd if os.name == "nt" else ["/bin/sh", "-c", command]
+            return proc_tree.run(args, cwd=root, env=proc_tree.user_env({"PYTHONIOENCODING": "utf-8"}),
+                                 timeout=timeout)
+
+    def measure(content: str) -> dict:
+        problem = _syntax_problem(abs_file_path, content)
+        passed = failed = 0
+        output = ""
+        timed_out = False
         if test_command:
             try:
-                res = subprocess.run(
-                    test_command,
-                    shell=True,
-                    cwd=repo.workspace_path,
-                    capture_output=True,
-                    text=True,
-                    timeout=30.0
-                )
-                tests_passed, lint_errors = _eval_test_run(res)
-            except Exception:
-                pass
-                
-        score = tests_passed - lint_errors - 1000 * syntax_errors
-        
-        last_run_metrics = {
-            "tests_passed": tests_passed,
-            "lint_errors": lint_errors,
-            "syntax_errors": syntax_errors
-        }
-        
-        if score > best_score:
-            best_score = score
-            best_content = modified_content
-            best_metrics = dict(last_run_metrics)
-            current_content = modified_content
-        else:
+                res = run_tests(test_command)
+                passed, failed = _eval_test_run(res)
+                timed_out = bool(getattr(res, "timed_out", False))
+                if timed_out:
+                    failed = max(failed, 1)
+                output = ((res.stdout or "") + ("\n" + res.stderr if res.stderr else "")).strip()
+            except Exception as e:
+                failed, output = 1, f"Could not run the tests: {e}"
+        return {"syntax_error": problem, "tests_passed": passed, "tests_failed": failed,
+                "timed_out": timed_out, "output": output}
+
+    def score(m: dict) -> int:
+        return m["tests_passed"] - m["tests_failed"] - (1000 if m["syntax_error"] else 0)
+
+    with file_ops._file_lock(abs_file_path):
+        try:
+            info = file_ops._load(abs_file_path)
+            with open(abs_file_path, "rb") as f:
+                original_bytes = f.read()
+        except OSError as e:
+            return {**base, "error": f"Failed to read file: {e}"}
+        original = info.text
+
+        modified = original
+        for i, (old, new) in enumerate(pairs, 1):
+            count = modified.count(old) if old else 0
+            if count != 1:
+                why = "was not found" if count == 0 else f"matches {count} places (add more context)"
+                return {**base, "error": f"Edit {i} {why}, so nothing was changed. Read the file and use its exact text."}
+            modified = modified.replace(old, new, 1)
+        if modified == original:
+            return {**base, "error": "The edits do not change the file."}
+
+        before = measure(original) if test_command else {"syntax_error": _syntax_problem(abs_file_path, original),
+                                                         "tests_passed": 0, "tests_failed": 0, "timed_out": False,
+                                                         "output": ""}
+        try:
+            file_ops._save(abs_file_path, info, modified)
+        except Exception as e:
+            return {**base, "error": f"Failed to write the edits: {e}"}
+        after = measure(modified)
+
+        kept = score(after) >= score(before)
+        if not kept:
             try:
-                _write_repaired(best_content)
-                current_content = best_content
-            except Exception:
-                pass
-                
-        if syntax_errors == 0 and lint_errors == 0 and tests_passed > 0:
-            break
-            
-    # Report metrics for best_content left on disk, not last_run_metrics.
-    total_errors = best_metrics["lint_errors"] + 1000 * best_metrics["syntax_errors"]
-    base_confidence = best_metrics["tests_passed"] / (best_metrics["tests_passed"] + total_errors + 1.0)
-    confidence = base_confidence * (1.0 - 0.05 * min(current_iteration, 10))
-    confidence = max(0.0, min(1.0, confidence))
-    
-    fixed = best_metrics["syntax_errors"] == 0 and best_metrics["lint_errors"] == 0
-    
+                file_ops._atomic_write(abs_file_path, original_bytes)
+            except Exception as e:
+                return {**base, "error": f"The edit made things worse and the original could not be put back: {e}"}
+
+    final = after if kept else before
+    fixed = kept and not after["syntax_error"] and after["tests_failed"] == 0 and (
+        after["tests_passed"] > 0 or not test_command)
+    if kept:
+        message = "Kept the edit." + (" Tests pass." if fixed and test_command else "")
+        if after["syntax_error"]:
+            message += f" The file still has a syntax error: {after['syntax_error']}"
+        elif test_command and after["tests_failed"]:
+            message += " Some tests still fail; see test_output."
+    else:
+        message = ("Put the original file back, because the edit made things worse "
+                   f"(tests passed {before['tests_passed']} → {after['tests_passed']}, "
+                   f"failed {before['tests_failed']} → {after['tests_failed']}"
+                   + (f", syntax error: {after['syntax_error']}" if after["syntax_error"] else "") + ").")
+    out = after["output"]
     return {
         "fixed": fixed,
-        "confidence": round(confidence, 2),
-        "tests_passed": best_metrics["tests_passed"],
-        "lint_errors": best_metrics["lint_errors"],
-        "iterations": current_iteration
+        "changed": kept,
+        "kept": kept,
+        "file": abs_file_path,
+        "message": message,
+        "tests_before": {"passed": before["tests_passed"], "failed": before["tests_failed"]},
+        "tests_after": {"passed": after["tests_passed"], "failed": after["tests_failed"],
+                        "timed_out": after["timed_out"]},
+        "tests_passed": final["tests_passed"],
+        "lint_errors": final["tests_failed"],
+        "test_output": out[-4000:] if out else "",
+        "iterations": 1,
     }

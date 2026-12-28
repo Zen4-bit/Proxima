@@ -5,7 +5,7 @@
 // populate providers, talks to the /ws WebSocket, and supports a multi-provider
 // "battle" mode.
 const REST_PORT = parseInt(process.env.PROXIMA_REST_PORT, 10) || 3210;
-const VERSION = '5.5.0';
+const VERSION = (() => { try { return require('../../../package.json').version; } catch { return '0.0.0'; } })();
 
 // Covers session and BYOK providers; unknown ids fall back to teal via getColor().
 const PROVIDER_COLORS = {
@@ -32,6 +32,7 @@ function getChatHTML(accentColor = '#22c55e') {
                     <button id="ws-connect-btn" onclick="toggleWS()" style="background:rgba(${rgb},.15);color:${accentColor};border:1px solid rgba(${rgb},.25);border-radius:6px;padding:5px 14px;font-size:11px;font-weight:600;cursor:pointer;transition:all .2s;">Connect</button>
                     <button id="battle-toggle-btn" onclick="toggleBattle()" style="background:rgba(249,115,22,.08);color:#f97316;border:1px solid rgba(249,115,22,.2);border-radius:6px;padding:5px 12px;font-size:11px;font-weight:600;cursor:pointer;transition:all .2s;">&#9876; Battle</button>
                     <button onclick="clearChat()" style="background:rgba(255,255,255,.03);color:#555;border:1px solid rgba(255,255,255,.06);border-radius:6px;padding:5px 10px;font-size:10px;cursor:pointer;">Clear</button>
+                    <input id="api-key-input" type="password" autocomplete="off" placeholder="API key (if set)" title="Only needed when an API key is set in Proxima" onchange="onApiKeyChanged(this.value)" style="width:130px;background:rgba(16,16,24,.9);color:#94a3b8;border:1px solid rgba(${rgb},.15);border-radius:6px;padding:5px 8px;font-size:11px;font-family:'JetBrains Mono',monospace;outline:none;" />
                     <span id="ws-timer" style="font-size:10px;color:#333;margin-left:auto;font-family:'JetBrains Mono',monospace;"></span>
                 </div>
                 <div id="battle-panel" style="display:none;padding:8px 14px;background:rgba(249,115,22,.03);border-bottom:1px solid rgba(249,115,22,.1);">
@@ -60,6 +61,29 @@ function getChatJS() {
     let _gatewayMode = 'session';
     let _enabledProviders = [];
     let _modelsData = [];
+    let _apiKey = '';
+    let _failedConnects = 0;
+    const NEEDS_KEY = 'This Proxima is protected by an API key. Paste it in the key box above.';
+    try { _apiKey = localStorage.getItem('proxima_api_key') || ''; } catch (e) { }
+
+    function authHeaders(extra) {
+        var h = Object.assign({}, extra || {});
+        if (_apiKey) h['Authorization'] = 'Bearer ' + _apiKey;
+        return h;
+    }
+
+    function onApiKeyChanged(v) {
+        _apiKey = String(v || '').trim();
+        try {
+            if (_apiKey) localStorage.setItem('proxima_api_key', _apiKey);
+            else localStorage.removeItem('proxima_api_key');
+        } catch (e) { }
+        _failedConnects = 0;
+        _userDisconnected = false;
+        if (ws && ws.readyState <= 1) { try { ws.close(); } catch (e) { } }
+        else connectWS();
+        loadModels();
+    }
 
     function getColor(p) {
         if (!p) return '#06b6d4';
@@ -87,7 +111,7 @@ function getChatJS() {
     // Fetch /v1/models on page load and populate UI
     async function loadModels() {
         try {
-            const res = await fetch('/v1/models');
+            const res = await fetch('/v1/models', { headers: authHeaders() });
             if (!res.ok) throw new Error('HTTP ' + res.status);
             const data = await res.json();
             _gatewayMode = data.mode || 'session';
@@ -271,6 +295,7 @@ function getChatJS() {
             return;
         }
         _userDisconnected = false;
+        _failedConnects = 0;
         connectWS();
     }
 
@@ -279,7 +304,9 @@ function getChatJS() {
         try {
             var _wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
             var _wsHost = location.host || ('localhost:' + ${REST_PORT});
-            ws = new WebSocket(_wsProto + '//' + _wsHost + '/ws');
+            var _wsQuery = _apiKey ? '?api_key=' + encodeURIComponent(_apiKey) : '';
+            ws = new WebSocket(_wsProto + '//' + _wsHost + '/ws' + _wsQuery);
+            ws._opened = false;
         } catch (e) {
             console.warn('[WS] Connect error:', e);
             setStatus('Disconnected', '#ef4444');
@@ -290,6 +317,8 @@ function getChatJS() {
         if (connectBtn) connectBtn.textContent = 'Connecting...';
 
         ws.onopen = () => {
+            ws._opened = true;
+            _failedConnects = 0;
             if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
             setStatus('Connected', '#22c55e');
             if (connectBtn) {
@@ -309,7 +338,8 @@ function getChatJS() {
             }
         };
 
-        ws.onclose = () => {
+        ws.onclose = (ev) => {
+            var wasOpen = ev && ev.target && ev.target._opened;
             setStatus('Disconnected', '#ef4444');
             if (connectBtn) {
                 connectBtn.textContent = 'Connect';
@@ -318,13 +348,18 @@ function getChatJS() {
                 connectBtn.style.borderColor = 'rgba(34,197,94,.25)';
             }
             clearTimer();
+            if (!wasOpen) _failedConnects++;
+            if (_failedConnects >= 4) {
+                addSystem(_apiKey ? 'Could not connect. Check the API key or press Connect.' : 'Could not connect. ' + NEEDS_KEY);
+                return;
+            }
             if (!_userDisconnected) {
                 if (reconnectTimer) clearTimeout(reconnectTimer);
                 reconnectTimer = setTimeout(() => {
                     if (!_userDisconnected && (!ws || ws.readyState > 1)) {
                         connectWS();
                     }
-                }, 3000);
+                }, wasOpen ? 3000 : Math.min(3000 * Math.pow(2, _failedConnects - 1), 20000));
             }
         };
 
@@ -398,12 +433,13 @@ function getChatJS() {
             if (thinking) body.thinking_level = thinking;
             const res = await fetch('/v1/chat/completions', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: authHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify(body)
             });
             clearTimer();
             removeTyping();
             const data = await res.json().catch(() => ({}));
+            if (res.status === 401) { addError(NEEDS_KEY); return; }
             if (!res.ok) {
                 addError(data.error?.message || data.error || ('HTTP ' + res.status));
                 return;
@@ -426,10 +462,11 @@ function getChatJS() {
             try {
                 const res = await fetch('/v1/chat/completions', {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: authHeaders({ 'Content-Type': 'application/json' }),
                     body: JSON.stringify({ model: p, message: text })
                 });
                 const data = await res.json().catch(() => ({}));
+                if (res.status === 401) { addBattleError(NEEDS_KEY, p); return; }
                 if (!res.ok) {
                     addBattleError(data.error?.message || data.error || ('HTTP ' + res.status), p);
                     return;
@@ -632,6 +669,7 @@ function getChatJS() {
     }
 
     // ─── Init: load models & connect on page ready ─────────────
+    (function () { var k = document.getElementById('api-key-input'); if (k && _apiKey) k.value = _apiKey; })();
     loadModels();
     connectWS();
     </script>

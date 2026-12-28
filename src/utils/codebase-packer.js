@@ -4,6 +4,7 @@
 import fs from 'fs';
 import path from 'path';
 import { generateTreeStringWithLineCounts, getTreeStats, generateFileTree } from './file-tree.js';
+import { findSecrets, redactSecrets } from './secrets.js';
 
 const DEFAULT_CONFIG = {
     maxFiles: 150,
@@ -58,24 +59,6 @@ const SKIP_FILES = new Set([
     'poetry.lock', 'Pipfile.lock',
     '.DS_Store', 'Thumbs.db', 'desktop.ini',
 ]);
-
-const SECRET_PATTERNS = [
-    { name: 'AWS Access Key', pattern: /\b(AKIA|ASIA)[A-Z0-9]{16}\b/ },
-    { name: 'AWS Secret Key', pattern: /aws_secret_access_key\s*=\s*[A-Za-z0-9/+=]{40}/i },
-    { name: 'GitHub Token', pattern: /\b(ghp_|gho_|ghu_|ghs_|ghr_)[A-Za-z0-9_]{36,}\b/ },
-    { name: 'GitLab Token', pattern: /\bglpat-[A-Za-z0-9_-]{20,}\b/ },
-    { name: 'Slack Token', pattern: /\bxox[bpors]-[A-Za-z0-9-]{10,}\b/ },
-    { name: 'Slack Webhook', pattern: /https:\/\/hooks\.slack\.com\/services\/T[A-Z0-9]+\/B[A-Z0-9]+\/[A-Za-z0-9]+/ },
-    { name: 'Google API Key', pattern: /\bAIza[A-Za-z0-9_-]{35}\b/ },
-    { name: 'Private Key', pattern: /-----BEGIN\s+(RSA\s+|EC\s+|DSA\s+|OPENSSH\s+)?PRIVATE\s+KEY-----/ },
-    { name: 'Generic API Key', pattern: /\b(api[_-]?key|apikey|api[_-]?secret)\s*[:=]\s*['"][A-Za-z0-9_\-/.]{20,}['"]/i },
-    { name: 'JWT Token', pattern: /\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/ },
-    { name: 'NPM Token', pattern: /\bnpm_[A-Za-z0-9]{36}\b/ },
-    { name: 'Stripe Key', pattern: /\b(sk_live_|pk_live_|sk_test_|pk_test_)[A-Za-z0-9]{20,}\b/ },
-    { name: 'Database URL', pattern: /(mongodb|postgres|mysql|redis):\/\/[^\s'"]+:[^\s'"]+@[^\s'"]+/i },
-    { name: 'Bearer Token', pattern: /[Bb]earer\s+[A-Za-z0-9_\-/.]{20,}/ },
-    { name: 'Heroku API Key', pattern: /\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/ },
-];
 
 function parseGitignore(rootDir) {
     const gitignorePath = path.join(rootDir, '.gitignore');
@@ -183,13 +166,7 @@ export function scanDirectory(rootDir, config = {}) {
 }
 
 export function scanForSecrets(content, filePath) {
-    const detected = [];
-    for (const { name, pattern } of SECRET_PATTERNS) {
-        if (pattern.test(content)) {
-            detected.push(name);
-        }
-    }
-    return detected;
+    return findSecrets(content);
 }
 
 export function packCodebase(dirPath, options = {}) {
@@ -221,18 +198,20 @@ export function packCodebase(dirPath, options = {}) {
 
     for (const file of files) {
         try {
-            const content = fs.readFileSync(file.path, 'utf8');
+            // Redact at read time, before the content can be sent anywhere.
+            const safe = redactSecrets(fs.readFileSync(file.path, 'utf8'));
+            const content = safe.text;
             const lineCount = content.split('\n').length;
             const tokenEstimate = Math.ceil(content.length / 4);
 
             lineCounts[file.relativePath] = lineCount;
             totalTokenEstimate += tokenEstimate;
 
-            const secrets = scanForSecrets(content, file.relativePath);
-            if (secrets.length > 0) {
+            if (safe.found.length > 0) {
                 secretWarnings.push({
                     file: file.relativePath,
-                    types: secrets,
+                    types: safe.found,
+                    hidden: safe.count,
                 });
             }
 
@@ -266,7 +245,7 @@ export function packCodebase(dirPath, options = {}) {
     sections.push(`- **Total Lines**: ${Object.values(lineCounts).reduce((a, b) => a + b, 0).toLocaleString()}`);
     sections.push(`- **Est. Tokens**: ~${totalTokenEstimate.toLocaleString()}`);
     if (secretWarnings.length > 0) {
-        sections.push(`- **⚠️ Security Warnings**: ${secretWarnings.length} file(s) with potential secrets`);
+        sections.push(`- **⚠️ Security Warnings**: ${secretWarnings.length} file(s) had secrets; their values were replaced with [REDACTED]`);
     }
     if (skipped.length > 0) {
         sections.push(`- **Skipped**: ${skipped.length} file(s)`);
@@ -282,7 +261,7 @@ export function packCodebase(dirPath, options = {}) {
     if (secretWarnings.length > 0) {
         sections.push(`## ⚠️ Security Warnings`);
         for (const warn of secretWarnings) {
-            sections.push(`- **${warn.file}**: ${warn.types.join(', ')}`);
+            sections.push(`- **${warn.file}**: ${warn.types.join(', ')} (hidden)`);
         }
         sections.push('');
     }

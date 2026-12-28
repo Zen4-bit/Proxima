@@ -31,6 +31,14 @@ INTERACTION:
   b.write_text('label', 'val')  Fill input field by label/placeholder (PREFERRED for forms)
   b.select('label', 'option')   Select dropdown option
   b.toggle_check('label', True) Check/uncheck checkbox
+  b.upload_files('Upload', ['C:/path/report.pdf'])  Attach files to a file field (by label, button text or selector)
+
+PAGE DIALOGS (alert / confirm / prompt / "Leave this page?"):
+  Alerts are closed by themselves. A confirm, prompt or leave dialog raises DialogOpen
+  (from proxima_agent.tools.browser_cdp); until it is answered nothing on the page responds.
+  b.dialog()                     The open dialog {type, message, default} or None
+  b.answer_dialog(True)          OK / Leave      b.answer_dialog(False)  Cancel / Stay
+  b.answer_dialog(True, 'text')  OK with the text to enter in a prompt
 
 TYPING (focus-dependent — use only when you've focused the right element):
   b.type_text('...')             Type text into focused element
@@ -124,7 +132,7 @@ WORKSPACE:
 
 "screenshots": """SCREENSHOTS — Full Reference
 
-All screenshots auto-attach to your next message.
+Inside run_python, the last screenshot saved is returned as an image.
 
 from proxima_agent.tools.code_env import screenshot
 
@@ -142,22 +150,22 @@ DESKTOP APP:
 TIPS:
   - screenshot() is the safe go-to for "see the screen"
   - Use browser/desktop screenshots when you need just that context
-  - All screenshots auto-attach — no need to read them from disk
+  - The screenshot tool (outside run_python) also returns the image directly
 """,
 
 "python": """PYTHON EXECUTION — Full Reference
 
 PERSISTENT ENVIRONMENT:
-  Variables, imports, and objects SURVIVE across execute() calls within a conversation.
+  Variables, imports, and objects SURVIVE across run_python calls.
   You can set x = 42 in one turn and use x in the next.
-  If you see '[SYSTEM: Execution environment was restarted]', state was lost — re-init.
+  If the result says the Python session was restarted, state was lost — re-create it.
 
 OUTPUT:
   Always use print() — stdout is captured and returned.
 
 IMPORTS:
-  from proxima_agent.tools.code_env import *
-  This gives you: file ops, search, lint, git, shell, network helpers
+  Already imported: everything from proxima_agent.tools.code_env
+  (file ops, search, lint, git, shell, network helpers, screenshot, workspace, verify)
 
   from proxima_agent.tools.browser_cdp import ChromeBrowser
   from proxima_agent.tools.desktop import Desktop

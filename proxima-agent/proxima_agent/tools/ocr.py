@@ -164,8 +164,8 @@ def _ocr_image(image):
     if platform.system() == "Windows":
         try:
             return _windows_native_ocr(image)
-        except Exception:
-            pass
+        except Exception as e:
+            tesseract_error = f"Windows text reading failed: {e}; Tesseract: {tesseract_error}"
     elif platform.system() == "Darwin":
         try:
             return _macos_native_ocr(image)
@@ -187,81 +187,99 @@ def _ocr_image(image):
     }
 
 
+# PowerShell cannot await WinRT calls directly, so each one goes through AsTask.
+_WINDOWS_OCR_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+  $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1
+function Await($op, [Type]$type) {
+  $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op))
+  [void]$task.Wait(-1)
+  $task.Result
+}
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.FileAccessMode, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Globalization.Language, Windows.Foundation, ContentType = WindowsRuntime]
+
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($env:PROXIMA_OCR_PATH)) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if (-not $engine) { $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage([Windows.Globalization.Language]::new('en-US')) }
+if (-not $engine) { throw 'No text-recognition language is installed in Windows.' }
+$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+$stream.Dispose()
+
+$words = New-Object System.Collections.ArrayList
+$lines = New-Object System.Collections.ArrayList
+foreach ($line in $result.Lines) {
+  [void]$lines.Add($line.Text)
+  foreach ($w in $line.Words) {
+    $r = $w.BoundingRect
+    [void]$words.Add([PSCustomObject]@{ text = $w.Text; x = [int][math]::Round($r.X); y = [int][math]::Round($r.Y);
+      w = [int][math]::Round($r.Width); h = [int][math]::Round($r.Height) })
+  }
+}
+[PSCustomObject]@{ text = ($lines -join "`n"); words = $words } | ConvertTo-Json -Compress -Depth 4
+"""
+
+
 def _windows_native_ocr(image):
-    """Extracts text using Windows native OCR API."""
+    """Extracts text using the OCR engine built into Windows 10/11."""
+    import base64
+    import json as json_mod
     import subprocess
     import tempfile
-    import json as json_mod
-    
+
+    max_side = 10000
+    scale = 1.0
+    if max(image.size) > max_side:
+        scale = max_side / max(image.size)
+        image = image.resize((int(image.width * scale), int(image.height * scale)))
+
     tmp = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
     image.save(tmp.name)
     tmp.close()
-    
     try:
-        ps_script = '''
-Add-Type -AssemblyName System.Runtime.WindowsRuntime
-$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
-$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime]
-
-$file = [Windows.Storage.StorageFile]::GetFileFromPathAsync($env:PROXIMA_OCR_PATH).GetAwaiter().GetResult()
-$stream = $file.OpenAsync([Windows.Storage.FileAccessMode]::Read).GetAwaiter().GetResult()
-$decoder = [Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream).GetAwaiter().GetResult()
-$bitmap = $decoder.GetSoftwareBitmapAsync().GetAwaiter().GetResult()
-
-$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
-$result = $engine.RecognizeAsync($bitmap).GetAwaiter().GetResult()
-
-$words = New-Object System.Collections.ArrayList
-foreach ($line in $result.Lines) {
-  foreach ($w in $line.Words) {
-    $r = $w.BoundingRect
-    [void]$words.Add([PSCustomObject]@{
-      text = $w.Text
-      x = [int][math]::Round($r.X)
-      y = [int][math]::Round($r.Y)
-      w = [int][math]::Round($r.Width)
-      h = [int][math]::Round($r.Height)
-    })
-  }
-}
-[PSCustomObject]@{ text = $result.Text; words = $words } | ConvertTo-Json -Compress -Depth 4
-'''
+        encoded = base64.b64encode(_WINDOWS_OCR_SCRIPT.encode("utf-16-le")).decode("ascii")
         result = subprocess.run(
-            ["powershell", "-NoProfile", "-Command", ps_script],
-            capture_output=True, text=True, timeout=15,
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+            stdin=subprocess.DEVNULL, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             env={**os.environ, "PROXIMA_OCR_PATH": tmp.name},
         )
-
-        raw = result.stdout.strip()
-        full_text = raw
+        raw = (result.stdout or "").strip()
+        if result.returncode != 0 or not raw.startswith("{"):
+            message = (result.stderr or raw or "no output").strip().splitlines()
+            raise RuntimeError(message[0][:300] if message else "no output")
+        data = json_mod.loads(raw)
+        words = data.get("words") or []
+        if isinstance(words, dict):
+            words = [words]
         blocks = []
-        try:
-            data = json_mod.loads(raw)
-            full_text = (data.get("text") or "").strip()
-            words = data.get("words") or []
-            if isinstance(words, dict):
-                words = [words]
-            for w in words:
-                try:
-                    bw, bh = int(w.get("w", 0)), int(w.get("h", 0))
-                    blocks.append({
-                        "text": w.get("text", ""),
-                        "x": int(w.get("x", 0)),
-                        "y": int(w.get("y", 0)),
-                        "width": bw,
-                        "height": bh,
-                        "confidence": 0.8,
-                    })
-                except Exception:
-                    continue
-        except Exception:
-            blocks = [
-                {"text": line, "x": 0, "y": 0, "width": 0, "height": 0, "confidence": 0.8}
-                for line in full_text.split("\n") if line.strip()
-            ]
-
+        for w in words:
+            try:
+                blocks.append({
+                    "text": w.get("text", ""),
+                    "x": int(int(w.get("x", 0)) / scale),
+                    "y": int(int(w.get("y", 0)) / scale),
+                    "width": int(int(w.get("w", 0)) / scale),
+                    "height": int(int(w.get("h", 0)) / scale),
+                    "confidence": 0.8,
+                })
+            except (TypeError, ValueError):
+                continue
         return {
-            "text": full_text,
+            "text": (data.get("text") or "").strip(),
             "blocks": blocks,
             "engine": "windows_native",
             "word_count": len(blocks),
@@ -269,7 +287,7 @@ foreach ($line in $result.Lines) {
     finally:
         try:
             os.unlink(tmp.name)
-        except Exception:
+        except OSError:
             pass
 
 
@@ -308,7 +326,7 @@ return outputText
 '''
         result = subprocess.run(
             ["osascript", "-l", "AppleScript", "-e", swift_script],
-            capture_output=True, text=True, timeout=15,
+            capture_output=True, text=True, errors="replace", timeout=15,
             env={**os.environ, "PROXIMA_OCR_PATH": tmp.name},
         )
 

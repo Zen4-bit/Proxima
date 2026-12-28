@@ -130,7 +130,7 @@ def _mac_displays() -> list[dict]:
     try:
         result = subprocess.run(
             ["system_profiler", "SPDisplaysDataType", "-json"],
-            capture_output=True, text=True, timeout=10
+            capture_output=True, text=True, errors="replace", timeout=10
         )
         data = json.loads(result.stdout)
         displays = []
@@ -169,7 +169,7 @@ def _linux_displays() -> list[dict]:
     try:
         result = subprocess.run(
             ["xrandr", "--query"],
-            capture_output=True, text=True, timeout=5
+            capture_output=True, text=True, errors="replace", timeout=5
         )
         displays = []
         # Match lines like: "HDMI-1 connected primary 1920x1080+0+0"
